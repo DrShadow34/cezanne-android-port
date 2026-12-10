@@ -19,7 +19,7 @@
  * NVRAM (calibration, IMEI, settings) and configuration files on the AP and
  * reaches them with FAT-style calls on drive letters. Behaviour (paths,
  * flags, error codes, reply layouts) follows MediaTek's ccci_fsd as seen in
- * MIUI 14's ccci_mdinit; see NOTES.md "Modem file service". Request: header
+ * MIUI 14's ccci_mdinit. Request: header
  * (reserved = request slot), u32 op, u32 argc, arguments. Reply: u32 op |
  * 0xffff0000, u32 count, results. Payloads longer than one packet are split
  * in 0xd80-byte chunks, each packet carrying the op word again, data[0]

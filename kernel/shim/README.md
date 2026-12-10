@@ -12,7 +12,7 @@ From cezanne-linux-port `linux/boot/shim` at f6c3dfc (GPL-2.0), plus:
   Android's init keeps our values where both set one.
 
 - Bring-up fallback: a blob packed with `mkshim.py ... - <ramdisk>` (a
-  ramdisk but no MIUI Image; kernel-dev of kernel/buildpc-kernel.sh, with the
+  ramdisk but no MIUI Image; kernel-dev of kernel/make.sh, with the
   rescue system's ramdisk) counts boots in the bootsel word (0x4d0eff00,
   tag "ARCH"); after 3 boots that never cleared it, the shim boots our kernel
   with that ramdisk instead of lk's (copied to 0x47c80000 before the Image
@@ -23,4 +23,4 @@ From cezanne-linux-port `linux/boot/shim` at f6c3dfc (GPL-2.0), plus:
 memory mapped at the same addresses (see the script for the inputs; needs
 lk's FDT, which carries the phone's serial number: never commit it).
 Both lk-import cases and the fallback were then booted on the phone
-(2026-11-14, NOTES.md).
+(2026-11-14).

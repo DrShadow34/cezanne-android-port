@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Runs on the build PC (started by build-kernel.sh): the Android kernel from
+# Run by build.sh in the kernel's work directory: the Android kernel from
 # cezanne-linux-port's linux-cezanne PKGBUILD, then the Android DTB and the
 # kernel blob lk boots (shim + DTB + Image, gzip).
-# usage: buildpc-kernel.sh <work dir> [blob]
+# usage: make.sh <work dir> [blob]
 #   work dir: port/ (git archive of cezanne-linux-port), android/ (this
 #   directory of android17-cezanne), stock-boot.img, optionally
 #   fallback.rd (the rescue system's ramdisk: never published, it carries
@@ -14,8 +14,8 @@
 #   shim boots this kernel with the rescue ramdisk instead (bring-up).
 set -euo pipefail
 W=$(realpath "$1")
-# P: the project directory (exported by scripts/buildpc.sh)
-SRCDEST=${P:?}/kernel/srcdest
+# downloads (kernel tarball, MediaTek repositories), shared by the builds
+SRCDEST=$(dirname "$W")/srcdest
 trap 'echo "BUILD-FAILED $?"' ERR
 cd "$W"
 
@@ -40,10 +40,10 @@ for p in android/driver-patches/*.patch; do
 done
 
 # sources: the kernel tarball and the MediaTek repositories, seeded once
-# from an Arch package build next to $P if there is one (reflinks on
-# btrfs); makepkg downloads what is missing
-A=$(dirname "$P")/arch-port-pkg/packaging/linux-cezanne
-if [[ ! -d $SRCDEST && -d $A ]]; then
+# from an Arch package build of linux-cezanne if KERNEL_SEED names one
+# (reflinks on btrfs); makepkg downloads what is missing
+A=${KERNEL_SEED:-}
+if [[ ! -d $SRCDEST && -n $A && -d $A ]]; then
 	mkdir -p "$SRCDEST"
 	cp -a --reflink=auto "$A"/linux-*.tar.xz "$SRCDEST"/
 	for r in conninfra wlan-adaptor wlan-core-gen4m common connfem bt-mt66xx gps; do

@@ -4,7 +4,7 @@
 
 DEVICE_PATH := device/xiaomi/cezanne
 # kernel blob, stock dtb section and modules (android17-cezanne
-# scripts/sync-tree.sh copies kernel/buildpc-kernel.sh's output here)
+# scripts/sync-tree.sh copies kernel/make.sh's output here)
 KERNEL_PATH := device/xiaomi/cezanne-kernel
 
 # Architecture: 4x Cortex-A77 + 4x Cortex-A55, arm64 userspace only
@@ -135,7 +135,7 @@ DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE += $(DEVICE_PATH)/configs/vintf/frame
 BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
 
 # SELinux: enforcing from boot since 2026-11-17 (to go back: the word
-# androidboot.selinux=permissive in kernel/android-bootargs + build-kernel.sh)
+# androidboot.selinux=permissive in kernel/android-bootargs + kernel/make.sh)
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/system_ext/private
 SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/system_ext/public

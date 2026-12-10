@@ -3,8 +3,8 @@
  * The receiver: boots both DSPs, sends the per-second host commands (epoch
  * tick, time / frequency, per-satellite code phase / Doppler prediction,
  * channel plan), reads the DSP's channel records and solves positions from
- * the fully locked ones (see NOTES "GNSS"); receiver.py of the Python
- * version, the same rules and arithmetic.
+ * the fully locked ones; the same rules and arithmetic as receiver.py of
+ * the Python version.
  *
  * Clock: the receiver's oscillator offset (Hz at L1; -200..+70 on this
  * phone, with temperature) starts at the saved value with a wide Doppler

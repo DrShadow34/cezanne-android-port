@@ -4,5 +4,5 @@ out/
 *.img.zst
 *.zip
 /tmp/
-# this machine: build PC, paths (scripts/env.sh)
-/scripts/local.env
+# local settings, not in git
+local.env

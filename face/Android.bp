@@ -1,4 +1,4 @@
-// Face unlock's prebuilts (face/fetch-face.sh; copied next to lib64/,
+// Face unlock's prebuilts (face/fetch.sh; copied next to lib64/,
 // include/ and etc/ by scripts/sync-tree.sh): ONNX Runtime 1.20.0 for
 // Android (MIT), the OpenCV zoo's YuNet (MIT) and SFace (Apache 2.0), and
 // Silent-Face-Anti-Spoofing's two MiniFASNets (Apache 2.0) as ONNX.

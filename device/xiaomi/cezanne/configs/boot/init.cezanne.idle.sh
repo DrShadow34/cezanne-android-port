@@ -2,7 +2,7 @@
 # MCUSYS-off idle (cpuidle state3, registered disabled: kernel/patches 9017),
 # on a minute after the boot has completed. Its first entry hung the SoC
 # before MCUPM was armed (Arch port); with port patch 0045 it holds, ~10 mA
-# off a static screen (NOTES "Screen-on idle").
+# off a static screen.
 # A marker stands while it is on; a clean shutdown or reboot removes it
 # (init.cezanne.rc "on shutdown"). A boot that finds it (the last session
 # ended in a reset, a hang the watchdog caught among them) leaves the state

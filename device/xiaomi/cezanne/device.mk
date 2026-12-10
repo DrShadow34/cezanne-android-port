@@ -70,7 +70,7 @@ PRODUCT_VENDOR_PROPERTIES += \
 # No ro.vendor.hwc.drm.present_fence_not_reliable (bring-up had it): with
 # it SurfaceFlinger ignores present fences and keeps hardware vsync, the
 # panel TE interrupt and the display path on while the screen is on, even
-# on a still screen (NOTES "Awake idle").
+# on a still screen.
 # Overlay planes (OVL0's four, each split over the two pipes). They were off
 # from 2026-11-14 (vendor.hwc.backend_override=client: black flashes when
 # the plane setup changed between frames) until 2026-11-21: with the frames
@@ -325,19 +325,20 @@ PRODUCT_PACKAGES += watchdogd
 # (use_memfd_prop) once the policy is enforced.
 PRODUCT_SYSTEM_PROPERTIES += sys.use_memfd=true
 
-# Bring-up builds: adb from the first boot, authorised for the build host's
-# key (scripts/sync-tree.sh puts it into device/xiaomi/cezanne-local; never
-# in the repository). A release build (RELEASE=1 ADB_KEY=none: no key file,
-# no WITH_ADB_INSECURE) has adb off until the user turns USB debugging on,
-# with the usual authorisation dialog.
+# Bring-up builds: adb from the first boot, authorised for a key given to
+# build.sh (ADB_KEY; scripts/sync-tree.sh puts it into
+# device/xiaomi/cezanne-local, never in the repository). Without one (and
+# without ADB_INSECURE, build.sh's default) adb is off until the user turns
+# USB debugging on, with the usual authorisation dialog.
 ifneq ($(wildcard device/xiaomi/cezanne-local/adb_keys),)
 PRODUCT_SYSTEM_PROPERTIES += persist.sys.usb.config=adb
 PRODUCT_ADB_KEYS := device/xiaomi/cezanne-local/adb_keys
 endif
 
-# Tester builds: debug collector + Magisk's app (tester/tester.mk)
+# Tester builds: debug collector + Magisk's app (tester/tester.mk, when
+# this tree has it)
 ifneq ($(wildcard device/xiaomi/cezanne-local/tester),)
-$(call inherit-product, device/xiaomi/cezanne/tester/tester.mk)
+$(call inherit-product-if-exists, device/xiaomi/cezanne/tester/tester.mk)
 endif
 
 # Sensors: own AIDL HAL on the SCP sensor hub (/dev/hf_manager; the kernel
@@ -370,7 +371,7 @@ PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/fingerprint/init.cezanne.tee.sh:$(TARGET_COPY_OUT_VENDOR)/bin/init.cezanne.tee.sh
 
 # Face unlock (face/): own face HAL on the pop-up front camera, YuNet + SFace
-# on ONNX Runtime (prebuilts: face/fetch-face.sh in android17-cezanne); a
+# on ONNX Runtime (prebuilts: face/fetch.sh in android17-cezanne); a
 # convenience-class sensor. Settings draws the enrolment preview from the
 # HAL's camera stream (overlay config_face_enroll_hal_owns_camera).
 PRODUCT_PACKAGES += \
@@ -418,7 +419,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.encode_concurrent_instances=4
 
 # Neural networks on the APU: the vendor.cezanne.ai service and its Python
-# runtime + models (device/xiaomi/cezanne-ai, ai/build-ai.sh)
+# runtime + models (device/xiaomi/cezanne-ai, ai/build.sh)
 PRODUCT_PACKAGES += \
     vendor.cezanne.ai-service \
     CezanneAi \
@@ -434,7 +435,7 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.consumerir.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.consumerir.xml
 
 # Google apps: MindTheGapps' build-time vendor/gapps (Android 17 branch
-# cinnamonbun, scripts/buildpc/local_manifests/gapps.xml): Play Store, Play
+# cinnamonbun, scripts/local_manifests/gapps.xml): Play Store, Play
 # Services, Google app, setup wizard and the sync adapters
 $(call inherit-product-if-exists, vendor/gapps/arm64/arm64-vendor.mk)
 

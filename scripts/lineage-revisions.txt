@@ -1,5 +1,5 @@
 # The LineageOS 24.0 checkout the port is built from: <path> <project> <remote> <revision>
-# (repo sync of 2026-11-15, vendor/gapps from scripts/buildpc/local_manifests/gapps.xml).
+# (repo sync of 2026-11-15, vendor/gapps from scripts/local_manifests/gapps.xml).
 # The patches in patches/lineage apply on these revisions.
 android LineageOS/android github e4b71068f6ee045ff30e4865a8d82f4047eb78ea
 art LineageOS/android_art github 747707d6ce1c145f2249f120c692e0aeb2b8a257

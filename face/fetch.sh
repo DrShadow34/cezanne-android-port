@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Face unlock's prebuilts on the build PC: ONNX Runtime for Android (MIT; the
+# Face unlock's prebuilts: ONNX Runtime for Android (MIT; the
 # arm64 library and the C headers out of the Maven AAR) and the two models
 # from the OpenCV model zoo (YuNet face detection, MIT; SFace recognition,
-# Apache 2.0), hashes pinned. Output: $P/face/install/{lib64,include,etc};
+# Apache 2.0), hashes pinned. Output: <work dir>/face/install/{lib64,include,etc};
 # sync-tree.sh puts it into the checkout with Android.bp.
 set -euo pipefail
-HERE=$(cd "$(dirname "$0")" && pwd)
-"$HERE/../scripts/buildpc.sh" bash -s <<'REMOTE'
-set -euo pipefail
-D=$P/face
+D=${1:?usage: face/fetch.sh <work dir>}/face
 mkdir -p $D/dl && cd $D/dl
 get() { # file url sha256
 	[ -s "$1" ] || curl -sfL -o "$1" "$2"
@@ -36,4 +33,3 @@ cp MiniFASNetV2.onnx $D/install/etc/face_liveness_v2.onnx
 cp MiniFASNetV1SE.onnx $D/install/etc/face_liveness_v1se.onnx
 echo "onnxruntime-android 1.20.0, yunet 2023mar, sface 2021dec, minifasnet v2 + v1se (yakhyo weights)" > $D/install/source.txt
 find $D/install -type f | sort
-REMOTE

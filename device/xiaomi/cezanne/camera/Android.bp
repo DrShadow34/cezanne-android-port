@@ -1,6 +1,6 @@
 // Camera HAL for the Redmi K30 Ultra: AIDL camera provider V1 on the czcam
 // engine (libcamera simple pipeline + software ISP on the GPU; built with
-// the NDK by camera/build-libcamera.sh, prebuilt in device/xiaomi/cezanne-camera).
+// the NDK by camera/build.sh, prebuilt in device/xiaomi/cezanne-camera).
 
 cc_binary {
     name: "android.hardware.camera.provider-service.cezanne",

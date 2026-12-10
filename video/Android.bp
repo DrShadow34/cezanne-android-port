@@ -1,4 +1,4 @@
-// Video decoding built with the NDK by android17-cezanne video/build-video.sh:
+// Video decoding built with the NDK by android17-cezanne video/build.sh:
 // libczvd (FFmpeg 9.0.2's decoders with the VA-API hwaccel, libva 2.24 and
 // libdrm linked in) and cezanne-linux-port's VA driver for cezanne-vdec,
 // loaded by libva from /vendor/lib64/dri. Copied next to lib64/ and

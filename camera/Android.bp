@@ -1,5 +1,5 @@
 // libcamera 0.7.2 (+ cezanne-linux-port's camera patch + patches/) and the
-// czcam engine, built with the NDK by android17-cezanne camera/build-libcamera.sh:
+// czcam engine, built with the NDK by android17-cezanne camera/build.sh:
 // simple pipeline + software ISP (GPU debayer through Android's EGL), the
 // simple IPA in process, tuning files from cezanne-linux-port. Copied next
 // to lib64/ and etc/ by scripts/sync-tree.sh.

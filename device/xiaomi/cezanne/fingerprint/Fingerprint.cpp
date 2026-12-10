@@ -4,8 +4,7 @@
  * sensor under the display. Capturing and matching run in the Goodix TA in the
  * Microtrust TEE (/dev/teei_fp; teei_daemon boots the TEE and serves its
  * storage). Own code: the TA's command protocol was read from MIUI's
- * libgf_hal.so and from traces of it (interoperability), see gfctl.c and NOTES
- * "Fingerprint".
+ * libgf_hal.so and from traces of it (interoperability), see gfctl.c.
  *
  * Every TA payload starts with u8 reset_flag, u8 pad[3], u32 module (1000 core,
  * 1001 algo, 1002 sensor, 1012 tap, 1013 dsp), u32 command, i32 result; the

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * The CONNSYS GNSS DSP link (/dev/gpsdl0 = L1, /dev/gpsdl1 = L5): framing,
- * descrambling and the MVCD boot of the DSP RAM code (see NOTES "GNSS").
+ * descrambling and the MVCD boot of the DSP RAM code.
  *
  * Link framing (both directions):
  *   AA F0 | word u16 | id u16 | payload | sum u16 | AA 0F

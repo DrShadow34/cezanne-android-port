@@ -1,7 +1,7 @@
 // The call uplink's echo cancelling and noise suppression behind the audio
 // HAL's speech filter interface: WebRTC's audio processing (AEC3, the
 // platform's external/webrtc) and RNNoise 0.2 (Xiph, BSD; sources and the
-// built-in model from its release tarball, voice/fetch-voice.sh).
+// built-in model from its release tarball, voice/fetch.sh).
 cc_library_shared {
     name: "libcezanne_speechfilter",
     vendor: true,

@@ -35,54 +35,39 @@ What works and what doesn't: [HARDWARE.md](HARDWARE.md).
 | `ai/` | the AI runtime on the APU (upscaling, segmentation, depth) for Android |
 | `face/` | face unlock's model and runtime fetch |
 | `voice/` | the call noise suppression filter (RNNoise) |
-| `scripts/` | build, sync and packaging scripts; `release/` holds the install packages' scripts and texts |
+| `scripts/` | the steps behind `build.sh` (tree sync, release packages) and the LineageOS revisions the patches apply to; `release/` holds the packages' install scripts and texts |
 | `windows-flasher/` | a Windows app that installs the build (fastboot / recovery packages) and goes back to MIUI |
 
 ## Building
 
-You need a Linux PC for the LineageOS build (the scripts drive it over
-ssh from another machine, which may be the same one), a checkout of
-[cezanne-linux-port](https://github.com/DrShadow34/cezanne-linux-port)
-(the kernel, patches and drivers; built at commit `f6c3dfc`), and files
-from the phone or its stock ROM that this repository does not include.
+On an x86-64 PC with Arch Linux (the kernel is built from the Linux
+port's PKGBUILD with `makepkg`) and what a LineageOS build needs (see
+LineageOS's build guides: a few hundred GB free, 32 GB of RAM or more),
+plus clang / lld / llvm, `dtc`, `meson`, `ninja` and `python3`:
 
-1. `cp scripts/local.env.example scripts/local.env` and fill it in: the
-   build PC (`BUILD_HOST`, ssh options) and the project directory there
-   (`P`). The checkout of cezanne-linux-port is looked for next to this
-   repository (`PORT` otherwise).
-2. On the build PC, under `$P`:
-   - `lineage/`: LineageOS 24.0, `scripts/buildpc/sync.sh` (Google's
-     `repo` in `$P/bin`). `scripts/buildpc/lineage-revisions.txt` lists
-     the revisions the patches were made against.
-   - `stock/boot.img` and `stock/boot-unpacked/dtb`: the boot image of the
-     MIUI fastboot ROM and its DTB section (lk needs the stock DTB in the
-     boot image).
+1. Put the files from your phone's stock system that this repository
+   cannot include into the work directory (`out/work`, or `WORK=...`):
+   - `stock/boot.img`: the boot image of the MIUI fastboot ROM (lk needs
+     its DTB section);
    - `firmware/vendor-firmware/`: the files the drivers load from
      `/vendor/firmware`, from the phone's stock partitions (the set the
-     Linux port's `collect-stock-firmware.sh` gathers), and
-     `firmware/vendor-thh/thh/`: a copy of the stock vendor partition's
+     Linux port's `collect-stock-firmware.sh` gathers);
+   - `firmware/vendor-thh/thh/`: a copy of the stock vendor partition's
      `/thh` (the TEE's trusted apps).
-3. Build the parts (each prints where its output goes; the kernel and
-   LineageOS builds run detached and log to `$P/logs`):
-   ```
-   kernel/build-kernel.sh
-   mesa/build-mesa.sh
-   camera/build-libcamera.sh
-   video/build-video.sh
-   ai/build-ai.sh
-   face/fetch-face.sh
-   voice/fetch-voice.sh
-   ```
-4. `scripts/sync-tree.sh` puts the device tree, the patches and the parts
-   into the checkout; `scripts/remote-build.sh lineage_cezanne-cp2a-userdebug`
-   builds (`scripts/night-tools/build.sh` does both and waits).
-   `RELEASE=1 ADB_KEY=none VARIANT=user scripts/night-tools/build.sh`
-   builds a release.
-5. `scripts/make-fastboot-package.sh` and `scripts/make-recovery-package.sh`
-   make the install packages (fastboot images with `flash-all`, or a zip
-   for TWRP). They contain the phone's proprietary firmware: don't
-   redistribute them.
+2. `./build.sh` makes the LineageOS 24.0 checkout (`repo`), clones
+   [cezanne-linux-port](https://github.com/DrShadow34/cezanne-linux-port)
+   next to this repository, builds the kernel, Mesa, libcamera, the video
+   decoder and the APU runtime, puts everything into the checkout and
+   builds `boot.img` and `super.img`. Steps can be run on their own
+   (`./build.sh kernel`, `./build.sh sync android`, ...); each logs to
+   `out/work/logs/`. `VARIANT=user ./build.sh` builds a release.
+   `scripts/lineage-revisions.txt` lists the revisions the LineageOS
+   patches were made against.
+3. `./flash.sh` installs the build over fastboot (bootloader unlocked,
+   phone in fastboot mode). It erases all data on the phone; `./flash.sh
+   --keep-data` updates an install of an earlier build of this tree.
 
-The phone needs an unlocked bootloader. Comments in the sources refer to
-`NOTES.md` and `HANDOFF.md`, the development notes, which are not part of
-this repository.
+`scripts/make-fastboot-package.sh` and `scripts/make-recovery-package.sh`
+turn a release build into packages for `flash-all` / the Windows flasher
+or for TWRP. They contain the phone's proprietary firmware: don't
+redistribute them.

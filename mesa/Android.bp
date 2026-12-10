@@ -1,5 +1,5 @@
 // Mesa 26.2.5 + the Mali-G77 patches (cezanne-linux-port software-patches/mesa),
-// built with the NDK by android17-cezanne mesa/build-mesa.sh: panfrost GLES
+// built with the NDK by android17-cezanne mesa/build.sh: panfrost GLES
 // (EGL loader: ro.hardware.egl / persist.graphics.egl = mesa) and PanVK
 // (ro.hardware.vulkan = panfrost). Buffer metadata through minigbm's
 // gralloc0 module (Mesa's cros u_gralloc; ro.hardware.gralloc = minigbm).

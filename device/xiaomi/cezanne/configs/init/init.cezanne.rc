@@ -229,7 +229,7 @@ on property:vendor.thermal.link_ready=1
     write /dev/thermal/tz-by-name/cpu-big1-thermal/policy power_allocator
     write /dev/thermal/tz-by-name/cpu-big2-thermal/policy power_allocator
     write /dev/thermal/tz-by-name/cpu-big3-thermal/policy power_allocator
-    # proportional gain below the control trip (95 C, kernel/buildpc-kernel.sh),
+    # proportional gain below the control trip (95 C, kernel/make.sh),
     # mW / C: k_pu (k_po is the one above the trip). The four A77s at 2.6 GHz
     # take ~3.9 W, sustainable-power is 1.1 W -> full speed up to ~87 C, then
     # a taper (the default, 90 for this trip pair, cut them back from 65 C)
