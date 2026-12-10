@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 03:30:00 +0100
+Subject: [PATCH] Encoder: RGB input as it comes, H.264 level 5.2
+
+Screen recording failed: SurfaceFlinger's RGBA_8888 buffers are not
+CPU-mappable, so the layout came back empty and FormatConverter, which
+only knows RGB as IMPLEMENTATION_DEFINED, refused them. RGB layouts are
+now read from the gralloc metadata (one plane, stride * 4 bytes), and
+where the device lists the format (cezanne-venc converts RGB itself) the
+encoder's input queue is switched to it before the first frame:
+VideoEncoder::setInputFormat(), no CPU pass. Level 5.2 for 1080x2400 at
+the panel's 120 Hz (the list stopped at 5.1).
+
+Change-Id: I4c42941262d51adbabbddd95f450e2e171816ecd
+---
+
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -16,6 +16,7 @@
+ #include <C2AllocatorGralloc.h>
+ #include <C2PlatformSupport.h>
+ #include <C2Work.h>
++#include <system/graphics.h>
+ #include <android/hardware/graphics/common/1.0/types.h>
+ #include <base/bind.h>
+ #include <base/bind_helpers.h>
+@@ -58,6 +59,33 @@
+                                                                 VideoPixelFormat* format) {
+     ALOGV("%s()", __func__);
+ 
++    // RGB buffers (screen recording, GL producers) by their gralloc format: they need not be
++    // CPU-mappable, the layout is one plane of stride * 4 bytes a row.
++    {
++        uint32_t width, height, halFormat, stride, generation, igbpSlot;
++        uint64_t usage, igbpId;
++        _UnwrapNativeCodec2GrallocMetadata(block.handle(), &width, &height, &halFormat, &usage,
++                                           &stride, &generation, &igbpId, &igbpSlot);
++        VideoPixelFormat rgb = VideoPixelFormat::UNKNOWN;
++        switch (halFormat) {
++        case HAL_PIXEL_FORMAT_RGBA_8888:
++            rgb = VideoPixelFormat::ABGR;  // R, G, B, A in memory
++            break;
++        case HAL_PIXEL_FORMAT_RGBX_8888:
++            rgb = VideoPixelFormat::XBGR;
++            break;
++        case HAL_PIXEL_FORMAT_BGRA_8888:
++            rgb = VideoPixelFormat::ARGB;  // B, G, R, A in memory
++            break;
++        default:
++            break;
++        }
++        if (rgb != VideoPixelFormat::UNKNOWN && stride) {
++            *format = rgb;
++            return std::vector<VideoFramePlane>{{stride * 4, 0, 0}};
++        }
++    }
++
+     // Get the C2PlanarLayout from the graphics block. The C2GraphicView returned by block.map()
+     // needs to be released before calling getGraphicBlockInfo(), or the lockYCbCr() call will block
+     // Indefinitely.
+@@ -463,12 +491,19 @@
+     // support the requested input format.
+     if ((mInputPixelFormat == VideoPixelFormat::UNKNOWN) && !work->input.buffers.empty()) {
+         VideoPixelFormat format = VideoPixelFormat::UNKNOWN;
+-        if (!getVideoFrameLayout(work->input.buffers.front()->data().graphicBlocks().front(),
+-                                 &format)) {
++        std::optional<std::vector<VideoFramePlane>> planes = getVideoFrameLayout(
++                work->input.buffers.front()->data().graphicBlocks().front(), &format);
++        if (!planes) {
+             ALOGE("Failed to get input block's layout");
+             reportError(C2_CORRUPTED);
+             return;
+         }
++        // RGB as it comes where the device converts it itself (no CPU pass over every frame)
++        const bool rgb = format == VideoPixelFormat::ABGR || format == VideoPixelFormat::XBGR ||
++                         format == VideoPixelFormat::ARGB;
++        if (rgb && mEncoder->inputFormat() != format && !planes->empty()) {
++            mEncoder->setInputFormat(format, planes->front().mStride);
++        }
+         if (mEncoder->inputFormat() != format) {
+             ALOG_ASSERT(!mInputFormatConverter);
+             ALOGV("Creating input format convertor (%s)",
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -271,7 +271,8 @@
+                                                  C2Config::LEVEL_AVC_3, C2Config::LEVEL_AVC_3_1,
+                                                  C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
+                                                  C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2,
+-                                                 C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1})})
++                                                 C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1,
++                                                 C2Config::LEVEL_AVC_5_2})})
+                         .withSetter(H264ProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
+                         .build());
+     } else if (caps.codec == VideoCodec::VP8) {
+--- a/components/include/v4l2_codec2/components/VideoEncoder.h
++++ b/components/include/v4l2_codec2/components/VideoEncoder.h
+@@ -84,6 +84,9 @@
+     virtual void requestKeyframe() = 0;
+ 
+     virtual VideoPixelFormat inputFormat() const = 0;
++    // Takes frames of |format| (|stride| bytes a row) as they are instead of kInputPixelFormat,
++    // if the device can; before the first frame only. False: frames need converting.
++    virtual bool setInputFormat(VideoPixelFormat /*format*/, uint32_t /*stride*/) { return false; }
+     virtual const ui::Size& visibleSize() const = 0;
+     virtual const ui::Size& codedSize() const = 0;
+ };
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -207,6 +207,59 @@
+     return mInputLayout ? mInputLayout.value().mFormat : VideoPixelFormat::UNKNOWN;
+ }
+ 
++bool V4L2Encoder::setInputFormat(VideoPixelFormat format, uint32_t stride) {
++    ALOGV("%s()", __func__);
++    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++
++    if (inputFormat() == format) return true;
++    if (mState == State::ERROR || mInputQueue->isStreaming()) return false;
++    std::optional<Fourcc> fourcc = Fourcc::fromVideoPixelFormat(format, true);
++    if (!fourcc) return false;
++    const uint32_t pixFmt = fourcc->toV4L2PixFmt();
++    const std::vector<uint32_t> supported =
++            mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++    if (std::find(supported.begin(), supported.end(), pixFmt) == supported.end()) return false;
++
++    // The device lists the format: switch the input queue over (nothing queued yet).
++    destroyInputBuffers();
++    std::optional<struct v4l2_format> v4l2Format =
++            mInputQueue->setFormat(pixFmt, mVisibleSize, 0, stride);
++    std::optional<VideoFrameLayout> layout;
++    if (v4l2Format) layout = V4L2Device::v4L2FormatToVideoFrameLayout(*v4l2Format);
++    if (!layout || layout->mFormat != format) {
++        ALOGE("Failed to switch the input to %s", videoPixelFormatToString(format).c_str());
++        onError();
++        return false;
++    }
++    mInputLayout = layout.value();
++    // One plane: the coded width is the row pitch in pixels (the device wants bytesperline x
++    // height in the plane; the layout says the visible width)
++    const uint32_t bytesPerPixel = format == VideoPixelFormat::RGB24 ? 3 : 4;
++    mInputLayout->mCodedSize.set(v4l2Format->fmt.pix_mp.plane_fmt[0].bytesperline / bytesPerPixel,
++                                 v4l2Format->fmt.pix_mp.height);
++    mInputCodedSize = mInputLayout->mCodedSize;
++
++    // The visible rectangle again, as after the first input format.
++    struct v4l2_selection selection;
++    memset(&selection, 0, sizeof(selection));
++    selection.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++    selection.target = V4L2_SEL_TGT_CROP;
++    selection.r.width = mVisibleSize.width;
++    selection.r.height = mVisibleSize.height;
++    if (mDevice->ioctl(VIDIOC_S_SELECTION, &selection) != 0) {
++        ALOGW("Failed to set the visible rectangle for %s",
++              videoPixelFormatToString(format).c_str());
++    }
++
++    if (!createInputBuffers()) {
++        onError();
++        return false;
++    }
++    ALOGI("Input frames as %s (%u bytes a row), no conversion",
++          videoPixelFormatToString(format).c_str(), stride);
++    return true;
++}
++
+ bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<uint8_t> level,
+                              const ui::Size& visibleSize, uint32_t stride, uint32_t keyFramePeriod,
+                              C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate,
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+@@ -46,6 +46,7 @@
+     void requestKeyframe() override;
+ 
+     VideoPixelFormat inputFormat() const override;
++    bool setInputFormat(VideoPixelFormat format, uint32_t stride) override;
+     const ui::Size& visibleSize() const override { return mVisibleSize; }
+     const ui::Size& codedSize() const override { return mInputCodedSize; }
+ 
+-- 
+2.47.0

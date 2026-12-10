@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:30:00 +0100
+Subject: [PATCH] audio: apex: a device's speech filter library
+
+The library ro.vendor.audio.primary.speech_filter names must be inside the
+APEX (its linker namespace is isolated). Soong config audio_primary /
+speech_filter = cezanne adds libcezanne_speechfilter.
+---
+diff --git a/audio/aidl/default/apex/com.android.hardware.audio/Android.bp b/audio/aidl/default/apex/com.android.hardware.audio/Android.bp
+index 510fee5..8c126ac 100644
+--- a/audio/aidl/default/apex/com.android.hardware.audio/Android.bp
++++ b/audio/aidl/default/apex/com.android.hardware.audio/Android.bp
+@@ -43,7 +43,13 @@ apex {
+         "libvirtualizersw",
+         "libvisualizeraidl",
+         "libvolumesw",
+-    ],
++    ] + select(soong_config_variable("audio_primary", "speech_filter"), {
++        // a device's library for the primary module's call uplink
++        // (ro.vendor.audio.primary.speech_filter): the APEX's namespace
++        // does not reach /vendor/lib64
++        "cezanne": ["libcezanne_speechfilter"],
++        default: [],
++    }),
+     prebuilts: [
+         "android.hardware.audio.service-aidl.example.rc",
+         "android.hardware.audio.service-aidl.xml",

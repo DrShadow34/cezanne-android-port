@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 23:30:00 +0100
+Subject: [PATCH] drv_helpers: map buffers writable always
+
+Google Camera's HDR+ (libgcastartup) rewrites rows of the RAW frames it
+got from an ImageReader, locked for reading: with a PROT_READ mapping of
+the dumb buffer that is a SIGSEGV on the first shot. ion / dma-buf
+grallocs map read-write whatever the lock asked for.
+
+Change-Id: I5d0c1f6b7a3e4c2d9b8a7f6e5d4c3b2a19080706
+---
+ drv_helpers.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drv_helpers.c b/drv_helpers.c
+--- a/drv_helpers.c
++++ b/drv_helpers.c
+@@ -531,7 +531,13 @@
+ 
+ int drv_get_prot(uint32_t map_flags)
+ {
+-	return (BO_MAP_WRITE & map_flags) ? PROT_WRITE | PROT_READ : PROT_READ;
++	/*
++	 * Always writable: what ion / dma-buf grallocs give, and what camera
++	 * applications count on (Google Camera's HDR+ rewrites rows of the RAW
++	 * frames it locked for reading; a read-only mapping is a SIGSEGV).
++	 */
++	(void)map_flags;
++	return PROT_WRITE | PROT_READ;
+ }
+ 
+ void drv_add_combination(struct driver *drv, const uint32_t format,
+-- 
+2.47.0

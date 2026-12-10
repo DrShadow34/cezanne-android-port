@@ -1,0 +1,338 @@
+simple ipa: af: a trigger searches from where the lens is
+
+A trigger in auto mode swept the whole range, 2.5 s. Google Camera, for
+every shot, switches from continuous to auto, cancels, triggers and gives
+it 2 s; then it cancelled, went back to continuous, and the sweep
+started once more: five seconds of hunting and a picture taken somewhere
+on the way.
+
+With the lens where a scan or a probe left it, a trigger (or a new
+metering window) probes a step to either side: both lower, and the lens
+is at the peak (a third of a second); one higher, and it climbs that
+way; flat, and the range is swept after all. Probes end at the vertex of
+the parabola through their last three samples (their steps are half a
+dioptre). A search under way is not started again by a mode change, a
+cancel or another trigger for the same tiles, and the focus survives the
+change to auto mode and back.
+---
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -75,6 +75,19 @@
+ constexpr double kProbeGain = 1.12;
+ constexpr double kClimbGain = 1.02;
+ constexpr unsigned int kClimbSteps = 16;
++/*
++ * A trigger, or a new metering window, with the lens where a scan or a
++ * probe left it searches from there instead of sweeping the range (2.5 s;
++ * Google Camera gives a trigger 2 s, then cancelled and the sweep started
++ * again in continuous mode).  The same probe with a verdict of its own:
++ * both sides below kPeakDrop of the middle, and the lens is at the peak
++ * (a broad one loses 2 % in half a dioptre, the measure is steady to 1 %);
++ * kSearchGain on one side, and it climbs; neither (flat: far off, or
++ * nothing to see), and the range is swept after all.
++ */
++constexpr double kPeakDrop = 0.985;
++constexpr double kSearchGain = 1.04;
++constexpr double kPlateauRatio = 0.8;
+ constexpr double kLostRatio = 0.3;
+ /* first scan after start: let the AGC converge */
+ constexpr unsigned int kStartupFrames = 20;
+@@ -199,16 +212,37 @@
+ 	if (mode && *mode != mode_) {
+ 		mode_ = *mode;
+ 		LOG(IPASoftAf, Debug) << "AfMode " << mode_;
++		const bool searching = phase_ == Phase::Coarse || phase_ == Phase::Fine ||
++				       (phase_ == Phase::Probe && triggered_);
+ 		if (mode_ == controls::AfModeContinuous) {
+-			/* after a scan on request (tap to focus): keep its result */
+-			if (phase_ == Phase::Focused) {
++			/*
++			 * after a scan on request (tap to focus): keep its
++			 * result; one still running goes on
++			 */
++			if (searching) {
++				;
++			} else if (phase_ == Phase::Focused || haveFocus_) {
++				endProbe(context);
++				phase_ = Phase::Focused;
+ 				focusedValue_ = 0.0;
+ 				changedFrames_ = 0;
+ 				recent_.clear();
+ 			} else {
+ 				startScan(context);
+ 			}
++		} else if (mode_ == controls::AfModeAuto) {
++			/* a scan goes on (a trigger follows); the focus is kept */
++			if (!searching) {
++				endProbe(context);
++				phase_ = Phase::Idle;
++			}
+ 		} else {
++			/*
++			 * manual: the lens stays (a locked continuous
++			 * autofocus is this), the focus is still one
++			 * until a position is set
++			 */
++			endProbe(context);
+ 			phase_ = Phase::Idle;
+ 		}
+ 	}
+@@ -235,18 +269,26 @@
+ 
+ 	/* a new metering area in continuous mode: refocus there */
+ 	if (refocus && mode_ == controls::AfModeContinuous)
+-		startScan(context);
++		startSearch(context, false);
+ 
+ 	const auto &trigger = controls.get(controls::AfTrigger);
+ 	if (trigger && mode_ == controls::AfModeAuto) {
+-		if (*trigger == controls::AfTriggerStart)
+-			startScan(context);
+-		else
++		const bool searching = phase_ == Phase::Coarse || phase_ == Phase::Fine ||
++				       (phase_ == Phase::Probe && triggered_);
++		if (*trigger == controls::AfTriggerStart) {
++			/* one already under way for these tiles: its result */
++			if (!searching || refocus)
++				startSearch(context, !refocus);
++		} else if (!searching) {
++			/* a cancel leaves a search to end: the next trigger's */
++			endProbe(context);
+ 			phase_ = Phase::Idle;
++		}
+ 	}
+ 
+ 	const auto &lensPosition = controls.get(controls::LensPosition);
+ 	if (lensPosition && mode_ == controls::AfModeManual) {
++		haveFocus_ = false;
+ 		context.activeState.af.position = position(*lensPosition);
+ 		context.activeState.af.dirty = true;
+ 	}
+@@ -307,6 +349,7 @@
+ void Af::startScan(IPAContext &context)
+ {
+ 	phase_ = Phase::Coarse;
++	haveFocus_ = false;
+ 	bestValue_ = 0.0;
+ 	bestPos_ = min_;
+ 	lastValue_ = 0.0;
+@@ -407,6 +450,8 @@
+ 	}
+ 
+ 	phase_ = Phase::Focused;
++	haveFocus_ = true;
++	scanValue_ = bestValue_;
+ 	/* reference: measured once the lens is back at the peak */
+ 	focusedValue_ = 0.0;
+ 	changedFrames_ = 0;
+@@ -536,6 +581,9 @@
+ 	/* a scan started from a request: let the first lens move settle */
+ 	if (measureFrame_ == 0 && (phase_ == Phase::Coarse || phase_ == Phase::Fine))
+ 		measureFrame_ = frame + kSettleFramesLong;
++	/* a search: the lens may be on its way back from a probe */
++	if (measureFrame_ == 0 && phase_ == Phase::Probe && triggered_)
++		measureFrame_ = frame + kSettleFrames;
+ 
+ 	double ev = frameContext.sensor.exposure * frameContext.sensor.gain;
+ 	if (lastEv_ > 0.0 && std::abs(ev / lastEv_ - 1.0) > kEvSteady)
+@@ -596,6 +644,11 @@
+ 			}
+ 			break;
+ 		case Phase::Probe:
++			if (triggered_ && probeVoters_) {
++				value = 0.0;
++				for (const auto &[i, w] : voters_)
++					value += w * tileValue(stats, i);
++			}
+ 			probeStep(context, frame, value);
+ 			break;
+ 		case Phase::Idle:
+@@ -609,8 +662,10 @@
+ 	case Phase::Fine:
+ 		state = controls::AfStateScanning;
+ 		break;
+-	case Phase::Focused:
+ 	case Phase::Probe:
++		state = triggered_ ? controls::AfStateScanning : controls::AfStateFocused;
++		break;
++	case Phase::Focused:
+ 		state = controls::AfStateFocused;
+ 		break;
+ 	case Phase::Failed:
+@@ -628,9 +683,11 @@
+ void Af::startProbe(IPAContext &context, uint32_t frame, double value)
+ {
+ 	phase_ = Phase::Probe;
++	triggered_ = false;
+ 	probeStage_ = 0;
+ 	probeCentre_ = target_;
+ 	probeValue_ = value;
++	probePrev_ = 0.0;
+ 	probeLost_ = value < focusedValue_ * kLostRatio;
+ 	changedFrames_ = 0;
+ 	recent_.clear();
+@@ -638,6 +695,55 @@
+ 	moveTo(context, target_ + probeStepSize(), frame);
+ }
+ 
++/* a trigger or a new window: from where the lens is, if that was a focus */
++void Af::startSearch(IPAContext &context, bool sameTiles)
++{
++	/*
++	 * The same tiles as for the scan before: measured as its fine scan
++	 * did, by the tiles that voted for the position it chose.  The plain
++	 * sum can peak elsewhere (a background with more detail than the
++	 * figure before it) and sent the first trigger after a scan away.
++	 */
++	probeVoters_ = sameTiles && !voters_.empty();
++	if (!haveFocus_ || phase_ == Phase::Coarse || phase_ == Phase::Fine) {
++		startScan(context);
++		return;
++	}
++	endProbe(context);
++	phase_ = Phase::Probe;
++	triggered_ = true;
++	probeStage_ = 4;	/* the middle is measured first */
++	probeCentre_ = target_;
++	probeValue_ = 0.0;
++	probePrev_ = 0.0;
++	probeLost_ = false;
++	changedFrames_ = 0;
++	recent_.clear();
++	/* frames in flight were metered with the tiles before */
++	measureFrame_ = 0;
++	LOG(IPASoftAf, Debug) << "Search from " << target_;
++}
++
++/* a probe given up: the lens back where it started */
++void Af::endProbe(IPAContext &context)
++{
++	if (phase_ != Phase::Probe)
++		return;
++	target_ = probeCentre_;
++	context.activeState.af.position = target_;
++	context.activeState.af.dirty = true;
++	phase_ = Phase::Focused;
++}
++
++/* the vertex of the parabola through three samples a step apart, in steps */
++static double vertex(double l, double m, double r)
++{
++	const double curve = l - 2.0 * m + r;
++	if (l <= 0.0 || r <= 0.0 || curve >= 0.0)
++		return 0.0;
++	return std::clamp(0.5 * (l - r) / curve, -0.5, 0.5);
++}
++
+ int32_t Af::probeStepSize() const
+ {
+ 	return std::max<int32_t>(step_ / kFineDivider, 1) * 2;
+@@ -646,8 +752,14 @@
+ void Af::probeStep(IPAContext &context, uint32_t frame, double value)
+ {
+ 	const int32_t step = probeStepSize();
++	int32_t offset = 0;
+ 
+ 	switch (probeStage_) {
++	case 4:		/* a search: the middle, with the tiles of now */
++		probeValue_ = value;
++		probeStage_ = 0;
++		moveTo(context, probeCentre_ + step, frame);
++		return;
+ 	case 0:		/* measured on the near side */
+ 		probeNear_ = target_ != probeCentre_ ? value : 0.0;
+ 		probeStage_ = 1;
+@@ -656,7 +768,32 @@
+ 	case 1: {	/* measured on the far side */
+ 		double far = target_ != probeCentre_ ? value : 0.0;
+ 		double side = std::max(probeNear_, far);
+-		if (side < probeValue_ * kProbeGain) {
++		if (side < probeValue_ * kSearchGain && triggered_) {
++			const double limit = probeValue_ * kPeakDrop;
++			if ((probeNear_ > 0.0 || far > 0.0) && probeNear_ <= limit && far <= limit) {
++				offset = std::lround(vertex(far, probeValue_, probeNear_) * step);
++				break;	/* at the peak (or at the end of the travel) */
++			}
++			/*
++			 * flat, but as sharp as the scan left it: a plateau
++			 * (things at several distances), the lens is on it
++			 */
++			if (probeVoters_ && scanValue_ > 0.0 &&
++			    probeValue_ >= scanValue_ * kPlateauRatio)
++				break;
++			/*
++			 * flat for a new window in continuous mode (the
++			 * tap's window gone again): no sweep through the
++			 * viewfinder for that, the lens stays until the
++			 * picture changes
++			 */
++			if (mode_ == controls::AfModeContinuous)
++				break;
++			startScan(context);
++			measureFrame_ = frame + kSettleFramesLong;
++			return;
++		}
++		if (!triggered_ && side < probeValue_ * kProbeGain) {
+ 			if (probeLost_) {
+ 				/* flat and much less than it was: could be far off */
+ 				startScan(context);
+@@ -666,6 +803,7 @@
+ 			break;	/* still the sharpest: only another picture */
+ 		}
+ 		probeDir_ = probeNear_ > far ? step : -step;
++		probePrev_ = probeValue_;
+ 		probeValue_ = side;
+ 		probeStage_ = 2;
+ 		probeSteps_ = 0;
+@@ -689,10 +827,14 @@
+ 		if (target_ != probeCentre_ && value >= probeValue_ * kClimbGain &&
+ 		    ++probeSteps_ < kClimbSteps) {
+ 			probeCentre_ = target_;
++			probePrev_ = probeValue_;
+ 			probeValue_ = value;
+ 			moveTo(context, probeCentre_ + probeDir_, frame);
+ 			return;
+ 		}
++		/* past the peak: it lies between the last three samples */
++		if (target_ == probeCentre_ + probeDir_)
++			offset = std::lround(vertex(probePrev_, probeValue_, value) * probeDir_);
+ 		if (probeSteps_ >= kClimbSteps) {
+ 			startScan(context);
+ 			measureFrame_ = frame + kSettleFramesLong;
+@@ -702,9 +844,12 @@
+ 	}
+ 
+ 	phase_ = Phase::Focused;
++	haveFocus_ = true;
++	triggered_ = false;
+ 	focusedValue_ = 0.0;	/* measured again once the lens is back */
+ 	changedFrames_ = 0;
+ 	recent_.clear();
++	probeCentre_ += offset;
+ 	moveTo(context, probeCentre_, frame);
+ 	LOG(IPASoftAf, Debug) << "Probe done at " << probeCentre_;
+ }
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -53,6 +53,8 @@
+ 	void scanStep(IPAContext &context, uint32_t frame, const SwIspStats *stats);
+ 	void vote(IPAContext &context, uint32_t frame);
+ 	void startProbe(IPAContext &context, uint32_t frame, double value);
++	void startSearch(IPAContext &context, bool sameTiles);
++	void endProbe(IPAContext &context);
+ 	void probeStep(IPAContext &context, uint32_t frame, double value);
+ 	int32_t probeStepSize() const;
+ 	float dioptres(int32_t position) const;
+@@ -97,7 +99,11 @@
+ 	std::vector<double> recent_;	/* the last values: is the picture still? */
+ 	unsigned int probeStage_ = 0, probeSteps_ = 0;
+ 	int32_t probeCentre_ = 0, probeDir_ = 0;
+-	double probeValue_ = 0.0, probeNear_ = 0.0;
++	double probeValue_ = 0.0, probeNear_ = 0.0, probePrev_ = 0.0;
++	double scanValue_ = 0.0;	/* the voters' sharpness where the last scan ended */
++	bool probeVoters_ = false;	/* a search measured by the last scan's voters */
++	bool triggered_ = false;	/* the probe answers a trigger: a scan to the outside */
++	bool haveFocus_ = false;	/* the lens is where a scan or a probe left it */
+ 	bool probeLost_ = false;
+ };
+ 

@@ -1,0 +1,133 @@
+Subject: camera: the IMX682's middle 4608x3456 at full resolution ("2x")
+
+A mode of our own on the vendor's full (custom4) table: the analogue crop
+on x 2320..6927, y 1744..5199 (multiples of 4: whole cells of the quad
+Bayer pattern), the output 4608x3456, 3546 lines a frame. Every pixel is
+read as in the 64 MP mode (QSC table and remosaic as there), a quarter of
+the rows: 15.6 frames a second against 7.8. A shorter line does not work
+(half: no frames, CAMSV error 0x10041; three quarters: frames of noise).
+The CAMSV main channel lists the size as a sixth one.
+---
+diff -ur a/drivers/camera/cezanne_camsv.c b/drivers/camera/cezanne_camsv.c
+--- a/drivers/camera/cezanne_camsv.c
++++ b/drivers/camera/cezanne_camsv.c
+@@ -191,6 +191,7 @@
+ 	u32 width3, height3;	/* a third one, within the first (0: none) */
+ 	u32 width4, height4;	/* and a fourth */
+ 	u32 width5, height5;	/* and a fifth */
++	u32 width6, height6;	/* and a sixth */
+ 	u32 pixfmt, pixfmt8;	/* 10 bits in 16, 8 bits */
+ 	bool own_engine;	/* streams next to another channel: CAMSV3 */
+ 	bool pix_mode2;		/* pixel mode 2 instead of 1 pixel/clock */
+@@ -223,6 +224,8 @@
+ 		.width4 = 2312, .height4 = 1736,
+ 		/* and its 240 fps one */
+ 		.width5 = 1920, .height5 = 1080,
++		/* and the middle of the quad-Bayer frame ("2x") */
++		.width6 = 4608, .height6 = 3456,
+ 		.pix_mode2 = true,
+ 		.code = MEDIA_BUS_FMT_SRGGB10_1X10, .pixfmt = V4L2_PIX_FMT_SRGGB10, .pixfmt8 = V4L2_PIX_FMT_SRGGB8,
+ 	}, {
+@@ -929,6 +932,9 @@
+ 	} else if (cfg->width5 && pix->width == cfg->width5 && pix->height == cfg->height5) {
+ 		*width = cfg->width5;
+ 		*height = cfg->height5;
++	} else if (cfg->width6 && pix->width == cfg->width6 && pix->height == cfg->height6) {
++		*width = cfg->width6;
++		*height = cfg->height6;
+ 	} else if (cfg->width2 && (pix->width > cfg->width || pix->height > cfg->height)) {
+ 		*width = cfg->width2;
+ 		*height = cfg->height2;
+@@ -966,15 +972,16 @@
+ {
+ 	struct cam_chan *ch = video_drvdata(file);
+ 	const struct cam_chan_cfg *cfg = ch->cfg;
+-	const u32 sizes[5][2] = {
++	const u32 sizes[6][2] = {
+ 		{ cfg->width, cfg->height },
+ 		{ cfg->width2, cfg->height2 },
+ 		{ cfg->width3, cfg->height3 },
+ 		{ cfg->width4, cfg->height4 },
+ 		{ cfg->width5, cfg->height5 },
++		{ cfg->width6, cfg->height6 },
+ 	};
+ 
+-	if (fsize->index > 4 || !sizes[fsize->index][0] ||
++	if (fsize->index > 5 || !sizes[fsize->index][0] ||
+ 	    (fsize->pixel_format != cfg->pixfmt &&
+ 	     fsize->pixel_format != cfg->pixfmt8))
+ 		return -EINVAL;
+diff -ur a/drivers/camera/imx682.c b/drivers/camera/imx682.c
+--- a/drivers/camera/imx682.c
++++ b/drivers/camera/imx682.c
+@@ -54,7 +54,7 @@
+  * the mode is a module-wide index (as a parameter: the mode to start in).
+  */
+ enum { IMX682_MODE_BIN, IMX682_MODE_FULL, IMX682_MODE_60, IMX682_MODE_120, IMX682_MODE_240,
+-       IMX682_NUM_MODES };
++       IMX682_MODE_TELE, IMX682_NUM_MODES };
+ 
+ static unsigned int mode;
+ module_param(mode, uint, 0444);
+@@ -67,6 +67,27 @@
+ 	unsigned int n_regs;
+ };
+ 
++/*
++ * The 2x mode's window over the full mode's table: the frame's lines, the
++ * analogue crop (x 2320..6927, y 1744..5199: multiples of 4, whole cells of
++ * the quad Bayer pattern), no digital crop, the output size.
++ */
++/* the full mode's line: nothing shorter gives a picture */
++#define IMX682_TELE_LINE_LEN	10288
++static const struct imx682_reg imx682_tele_window[] = {
++	{ 0x0340, 0x0d }, { 0x0341, 0xda },
++	{ 0x0344, 0x09 }, { 0x0345, 0x10 },
++	{ 0x0346, 0x06 }, { 0x0347, 0xd0 },
++	{ 0x0348, 0x1b }, { 0x0349, 0x0f },
++	{ 0x034a, 0x14 }, { 0x034b, 0x4f },
++	{ 0x0408, 0x00 }, { 0x0409, 0x00 },
++	{ 0x040a, 0x00 }, { 0x040b, 0x00 },
++	{ 0x040c, 0x12 }, { 0x040d, 0x00 },
++	{ 0x040e, 0x0d }, { 0x040f, 0x80 },
++	{ 0x034c, 0x12 }, { 0x034d, 0x00 },
++	{ 0x034e, 0x0d }, { 0x034f, 0x80 },
++};
++
+ static const struct imx682_mode imx682_modes[IMX682_NUM_MODES] = {
+ 	[IMX682_MODE_BIN] = { 4624, 3472, 1029000000, 9432, 3636,
+ 			      imx682_preview, ARRAY_SIZE(imx682_preview) },
+@@ -78,6 +99,14 @@
+ 			      imx682_custom2, ARRAY_SIZE(imx682_custom2) },
+ 	[IMX682_MODE_240] = { 1920, 1080, 807000000, 2728, 1232,
+ 			      imx682_hs_video, ARRAY_SIZE(imx682_hs_video) },
++	/*
++	 * "2x": the middle 4608x3456 of the full mode's frame (its table,
++	 * then imx682_tele_window), every pixel read as in the full mode: a
++	 * quarter of the field at the full resolution. A quarter of the rows
++	 * a frame.
++	 */
++	[IMX682_MODE_TELE] = { 4608, 3456, 567000000, IMX682_TELE_LINE_LEN, 3456 + 90,
++			       imx682_full, ARRAY_SIZE(imx682_full) },
+ };
+ 
+ #define IMX682_MODE		(&imx682_modes[mode < IMX682_NUM_MODES ? mode : 0])
+@@ -309,7 +338,7 @@
+ /* vendor sensor_init() + the mode's table, then the current controls */
+ static int imx682_start(struct imx682 *s)
+ {
+-	const bool full = mode == IMX682_MODE_FULL;
++	const bool full = mode == IMX682_MODE_FULL || mode == IMX682_MODE_TELE;
+ 	u8 fc = 0xff;
+ 	int ret, i;
+ 
+@@ -332,6 +361,9 @@
+ 				dev_warn(&s->client->dev, "QSC table write: %d\n", ret);
+ 		}
+ 		ret = imx682_write_table(s, imx682_full, ARRAY_SIZE(imx682_full));
++		if (!ret && mode == IMX682_MODE_TELE)
++			ret = imx682_write_table(s, imx682_tele_window,
++						 ARRAY_SIZE(imx682_tele_window));
+ 		if (!ret && s->qsc_state != 1)
+ 			ret = imx682_write(s, IMX682_REG_QSC_EN, 0x00, 1);
+ 	}

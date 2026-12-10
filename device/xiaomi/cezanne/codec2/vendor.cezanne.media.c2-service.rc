@@ -1,0 +1,10 @@
+# Codec2 stores of the hardware video codecs (the video nodes: group
+# camera; the VA display: the GPU's render node)
+service vendor-cezanne-media-c2 /vendor/bin/hw/vendor.cezanne.media.c2-service
+    class hal
+    user mediacodec
+    group camera mediadrm drmrpc graphics
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh
+    # started by init.cezanne.rc once cezanne-vdec / cezanne-venc are loaded
+    disabled

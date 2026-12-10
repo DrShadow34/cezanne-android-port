@@ -1,0 +1,17 @@
+[binaries]
+ar = '@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+c = ['@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang']
+cpp = ['@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
+c_ld = 'lld'
+cpp_ld = 'lld'
+strip = '@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+pkg-config = ['/usr/bin/false']
+
+[built-in options]
+cpp_link_args = ['-static-libstdc++']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

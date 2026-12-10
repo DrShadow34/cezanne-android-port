@@ -1,0 +1,6 @@
+# after vendor.cezanne-tee (post-fs-data): the HAL waits for the TEE itself
+service vendor.fingerprint-cezanne /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.cezanne
+    class late_start
+    user system
+    group system
+    interface aidl android.hardware.biometrics.fingerprint.IFingerprint/default

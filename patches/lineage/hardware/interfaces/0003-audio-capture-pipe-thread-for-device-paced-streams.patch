@@ -1,0 +1,60 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 15:35:00 +0100
+Subject: [PATCH] audio: capture pipe thread for device-paced streams
+
+inputIoThread hands a buffer read from ALSA to the pipe in a loop, but
+every retry after a partial write started again at the beginning of the
+buffer: the start was delivered twice and the end lost. It now continues
+where the last write stopped.
+
+A capture pipe is made with writeCanBlock, and MonoPipe then throttles
+its writer: after every write it sleeps 0.5 to 1.75 times the duration
+of the frames written, to hold the fill near 11/16 of the pipe. The
+writer is the thread reading ALSA, which is already paced by the device.
+With device pacing the reader also waits for a whole buffer, the size of
+the pipe, so the pipe sat at its fullest and the ALSA thread slept 1.75x
+the audio it had read: ALSA overran, a 8.09 s recording held 7.00 s.
+Device-paced capture now uses a non-blocking pipe of four buffers: the
+ALSA thread only waits (1 ms steps) while the pipe is really full.
+
+---
+diff --git a/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp b/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
+index 0cfc7b1..af14aef 100644
+--- a/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
++++ b/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
+@@ -47,7 +47,9 @@ StreamAlsaMonoPipe::~StreamAlsaMonoPipe() {
+ 
+ ::android::sp<::android::MonoPipe> StreamAlsaMonoPipe::makeSink(bool writeCanBlock) {
+     const ::android::NBAIO_Format format = getPipeFormat();
+-    auto sink = ::android::sp<::android::MonoPipe>::make(mBufferSizeFrames, format, writeCanBlock);
++    // A device-paced capture pipe holds four buffers: its reader waits for whole buffers.
++    const size_t frames = mIsInput && mPacedByDevice ? 4 * mBufferSizeFrames : mBufferSizeFrames;
++    auto sink = ::android::sp<::android::MonoPipe>::make(frames, format, writeCanBlock);
+     const ::android::NBAIO_Format offers[1] = {format};
+     size_t numCounterOffers = 0;
+     ssize_t index = sink->negotiate(offers, 1, nullptr, numCounterOffers);
+@@ -84,7 +86,9 @@ StreamAlsaMonoPipe::~StreamAlsaMonoPipe() {
+         return status;
+     }
+     for (size_t i = 0; i < alsaDeviceProxies.size(); ++i) {
+-        auto sink = makeSink(mIsInput);  // Do not block the writer when it is on our thread.
++        // Do not block the writer when it is on our thread. The ALSA thread of a capture
++        // stream paced by the device must not be throttled by the pipe either.
++        auto sink = makeSink(mIsInput && !mPacedByDevice);
+         if (sink != nullptr) {
+             sinks.push_back(sink);
+         } else {
+@@ -195,9 +199,12 @@ void StreamAlsaMonoPipe::inputIoThread(size_t idx) {
+             while (bufferFramesWritten < mBufferSizeFrames) {
+                 if (!mIoThreadIsRunning) return;
+                 ssize_t framesWrittenOrError =
+-                        mSinks[idx]->write(&buffer[0], mBufferSizeFrames - bufferFramesWritten);
++                        mSinks[idx]->write(&buffer[bufferFramesWritten * mFrameSizeBytes],
++                                           mBufferSizeFrames - bufferFramesWritten);
+                 if (framesWrittenOrError >= 0) {
+                     bufferFramesWritten += framesWrittenOrError;
++                    // a non-blocking pipe is full: wait for the reader
++                    if (mPacedByDevice && bufferFramesWritten < mBufferSizeFrames) usleep(1000);
+                 } else {
+                     LOG(WARNING) << __func__ << "[" << idx
+                                  << "]: Error while writing into the pipe: "

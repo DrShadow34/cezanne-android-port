@@ -1,0 +1,312 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] input: goodix_yellowstone: fod_wake, the fingerprint area wakes the system
+
+In suspend the GT9896 sleeps (command 0x05): on Android's always-on display
+the system is suspended, and a finger on the fingerprint sensor under the
+display did nothing.
+
+With fod_wake (sysfs) suspend puts the chip in its gesture mode instead, as
+the vendor driver does for the fingerprint area alone (command 0x08,
+argument ~(0xf8 | 1)), with its interrupt as a wakeup source. A finger on
+the area ('F') wakes the system and shows in fod_press (count, x, y,
+overlap; pollable): for a sensors HAL to hand to Android as its
+fingerprint long-press sensor. The reset back to normal scanning waits
+for the finger's release ('U'; 5 s at most).
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/input/touchscreen/goodix_yellowstone.c b/drivers/input/touchscreen/goodix_yellowstone.c
+--- a/drivers/input/touchscreen/goodix_yellowstone.c	2026-11-16 17:06:13.533661977 +0100
++++ b/drivers/input/touchscreen/goodix_yellowstone.c	2026-11-16 17:54:28.438790425 +0100
+@@ -22,6 +22,15 @@
+  * ~0.2 s) leave it asleep. A sleep command sent while its firmware is still
+  * starting after the reset is lost and it scans through the next suspend
+  * (~16 mA), so suspend waits until it has had GOODIX_YS_BOOT_MS.
++ *
++ * FOD wake (sysfs fod_wake, for a fingerprint sensor under the display whose
++ * touch has to work while the system sleeps): suspend puts the chip in its
++ * gesture mode instead (vendor driver: command 0x08, argument ~(0xf8 | 1),
++ * the fingerprint area alone). A finger on the area ('F', 0x46) wakes the
++ * system and shows in sysfs fod_press (a count, the finger's x, y and its
++ * overlap with the area; poll() it); no input event, the system is asleep
++ * for everything else on the panel. The reset back to normal scanning waits
++ * for the finger's release ('U', 0x55).
+  */
+ #include <linux/delay.h>
+ #include <linux/devm-helpers.h>
+@@ -32,6 +41,8 @@
+ #include <linux/input/touchscreen.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/unaligned.h>
+ 
+@@ -44,7 +55,15 @@
+ #define GOODIX_YS_POINT_LEN	8
+ #define GOODIX_YS_MAX_TOUCH	10
+ #define GOODIX_YS_TOUCH_EVENT	0x80
++#define GOODIX_YS_GESTURE_EVENT	0x20
++#define GOODIX_YS_FP_EVENT	0x08
+ #define GOODIX_YS_CMD_SLEEP	0x05
++#define GOODIX_YS_CMD_GESTURE	0x08
++#define GOODIX_YS_GESTURE_FOD	0x06	/* ~(0xf8 | BIT(0)): FOD area only */
++#define GOODIX_YS_GESTURE_LEN	37
++#define GOODIX_YS_GESTURE_F	0x46	/* finger on the fingerprint area */
++#define GOODIX_YS_GESTURE_U	0x55	/* and off it */
++#define GOODIX_YS_FOD_HOLD_MS	5000	/* at most, before the reset */
+ #define GOODIX_YS_WAKE_DELAY_MS	500
+ #define GOODIX_YS_BOOT_MS	300
+ 
+@@ -55,6 +74,13 @@ struct goodix_ys {
+ 	struct touchscreen_properties prop;
+ 	struct delayed_work resume_work;
+ 	unsigned long ready;		/* jiffies: running after the reset */
++	/* state, fod_*; the IRQ thread against suspend / resume / sysfs */
++	struct mutex lock;
++	enum { GOODIX_YS_ACTIVE, GOODIX_YS_SLEEP, GOODIX_YS_GESTURE } state;
++	bool fod_wake;			/* sysfs: gesture mode in suspend */
++	bool fod_down;			/* 'F' reported, 'U' not yet */
++	unsigned int fod_count, fod_x, fod_y, fod_overlap;	/* sysfs fod_press */
++	unsigned long fod_since;	/* jiffies of the resume with it down */
+ 	u8 buf[GOODIX_YS_HEAD_LEN + GOODIX_YS_POINT_LEN * GOODIX_YS_MAX_TOUCH + 4];
+ };
+ 
+@@ -85,16 +111,17 @@ static int goodix_ys_write_u8(struct goo
+ 	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
+ }
+ 
+-/* command byte, be16 argument (0), be16 sum of the three */
+-static int goodix_ys_command(struct goodix_ys *ts, u8 cmd)
++/* command byte, argument byte, 0, be16 sum of the three */
++static int goodix_ys_command(struct goodix_ys *ts, u8 cmd, u8 arg)
+ {
+ 	u8 buf[7];
+ 	int ret;
+ 
+ 	put_unaligned_be16(GOODIX_YS_REG_CMD, buf);
+ 	buf[2] = cmd;
+-	put_unaligned_be16(0, buf + 3);
+-	put_unaligned_be16(cmd, buf + 5);
++	buf[3] = arg;
++	buf[4] = 0;
++	put_unaligned_be16(cmd + arg, buf + 5);
+ 	ret = i2c_master_send(ts->client, buf, sizeof(buf));
+ 	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
+ }
+@@ -134,6 +161,41 @@ static void goodix_ys_report(struct good
+ 	input_sync(ts->input);
+ }
+ 
++/*
++ * Gesture mode (vendor gsx_gesture_ist()): status, type at [4], for 'F' the
++ * finger's x, y (be16 at [8], [10]) and its overlap with the area at [12].
++ * With ts->lock held.
++ */
++static void goodix_ys_gesture(struct goodix_ys *ts)
++{
++	u8 *d = ts->buf;
++
++	if (goodix_ys_read(ts, GOODIX_YS_REG_COOR, d, GOODIX_YS_GESTURE_LEN))
++		return;
++	if (!(d[0] & GOODIX_YS_GESTURE_EVENT) ||
++	    !goodix_ys_csum_ok(d, GOODIX_YS_HEAD_LEN)) {
++		/* not one: the mode again, as the vendor driver */
++		goodix_ys_command(ts, GOODIX_YS_CMD_GESTURE, GOODIX_YS_GESTURE_FOD);
++		goto ack;
++	}
++	dev_dbg(&ts->client->dev, "gesture %*ph\n", 16, d);
++	if (!(d[0] & GOODIX_YS_FP_EVENT))
++		goto ack;
++	if (d[4] == GOODIX_YS_GESTURE_F && !ts->fod_down) {
++		ts->fod_down = true;
++		ts->fod_count++;
++		ts->fod_x = get_unaligned_be16(d + 8);
++		ts->fod_y = get_unaligned_be16(d + 10);
++		ts->fod_overlap = d[12];
++		pm_wakeup_event(&ts->client->dev, 3000);
++		sysfs_notify(&ts->client->dev.kobj, NULL, "fod_press");
++	} else if (d[4] == GOODIX_YS_GESTURE_U) {
++		ts->fod_down = false;
++	}
++ack:
++	goodix_ys_write_u8(ts, GOODIX_YS_REG_COOR, 0);
++}
++
+ static irqreturn_t goodix_ys_irq(int irq, void *data)
+ {
+ 	struct goodix_ys *ts = data;
+@@ -141,6 +203,12 @@ static irqreturn_t goodix_ys_irq(int irq
+ 	int len = GOODIX_YS_HEAD_LEN + GOODIX_YS_POINT_LEN + 2;
+ 	int num;
+ 
++	guard(mutex)(&ts->lock);
++	if (ts->state == GOODIX_YS_GESTURE) {
++		goodix_ys_gesture(ts);
++		return IRQ_HANDLED;
++	}
++
+ 	if (goodix_ys_read(ts, GOODIX_YS_REG_COOR, ts->buf, len))
+ 		return IRQ_HANDLED;
+ 
+@@ -181,26 +249,70 @@ static void goodix_ys_resume_work(struct
+ 	struct goodix_ys *ts = container_of(to_delayed_work(work),
+ 					    struct goodix_ys, resume_work);
+ 
++	/* a finger on the fingerprint area: its release first (gesture mode) */
++	scoped_guard(mutex, &ts->lock) {
++		if (ts->state == GOODIX_YS_GESTURE && ts->fod_down &&
++		    time_before(jiffies, ts->fod_since +
++				msecs_to_jiffies(GOODIX_YS_FOD_HOLD_MS))) {
++			schedule_delayed_work(&ts->resume_work,
++					      msecs_to_jiffies(100));
++			return;
++		}
++	}
++	/* in gesture mode the IRQ is on */
++	if (ts->state == GOODIX_YS_GESTURE)
++		disable_irq(ts->client->irq);
+ 	goodix_ys_reset(ts);
+ 	ts->ready = jiffies + msecs_to_jiffies(GOODIX_YS_BOOT_MS);
+ 	goodix_ys_write_u8(ts, GOODIX_YS_REG_ESD, 0);
++	scoped_guard(mutex, &ts->lock) {
++		ts->fod_down = false;
++		ts->state = GOODIX_YS_ACTIVE;
++	}
+ 	enable_irq(ts->client->irq);
+ }
+ 
+ static int goodix_ys_suspend(struct device *dev)
+ {
+ 	struct goodix_ys *ts = dev_get_drvdata(dev);
+-	int ret;
++	int want = ts->fod_wake ? GOODIX_YS_GESTURE : GOODIX_YS_SLEEP;
++	int ret = 0;
+ 
+-	/* the last resume's reset not run yet: still asleep, IRQ off */
+-	if (cancel_delayed_work_sync(&ts->resume_work))
+-		return 0;
+-	if (time_before(jiffies, ts->ready))
+-		msleep(jiffies_to_msecs(ts->ready - jiffies));
+-	disable_irq(ts->client->irq);
+-	ret = goodix_ys_command(ts, GOODIX_YS_CMD_SLEEP);
+-	if (ret)
+-		dev_warn(dev, "sleep command failed: %d\n", ret);
++	/*
++	 * The last resume's reset not run yet: still in its suspend mode. For
++	 * the other one the chip has to be reset first (IRQ off for that).
++	 */
++	if (cancel_delayed_work_sync(&ts->resume_work) && ts->state != want) {
++		if (ts->state == GOODIX_YS_GESTURE)
++			disable_irq(ts->client->irq);
++		goodix_ys_reset(ts);
++		ts->ready = jiffies + msecs_to_jiffies(GOODIX_YS_BOOT_MS);
++		goodix_ys_write_u8(ts, GOODIX_YS_REG_ESD, 0);
++		scoped_guard(mutex, &ts->lock) {
++			ts->fod_down = false;
++			ts->state = GOODIX_YS_ACTIVE;
++		}
++		enable_irq(ts->client->irq);
++	}
++	if (ts->state == GOODIX_YS_ACTIVE) {
++		if (time_before(jiffies, ts->ready))
++			msleep(jiffies_to_msecs(ts->ready - jiffies));
++		if (want == GOODIX_YS_SLEEP)
++			disable_irq(ts->client->irq);
++		scoped_guard(mutex, &ts->lock) {
++			if (want == GOODIX_YS_SLEEP)
++				ret = goodix_ys_command(ts, GOODIX_YS_CMD_SLEEP, 0);
++			else
++				ret = goodix_ys_command(ts, GOODIX_YS_CMD_GESTURE,
++							GOODIX_YS_GESTURE_FOD);
++			ts->state = want;
++		}
++		if (ret)
++			dev_warn(dev, "%s command failed: %d\n",
++				 want == GOODIX_YS_SLEEP ? "sleep" : "gesture", ret);
++	}
++	if (ts->state == GOODIX_YS_GESTURE)
++		enable_irq_wake(ts->client->irq);
+ 	return 0;
+ }
+ 
+@@ -208,6 +320,9 @@ static int goodix_ys_resume(struct devic
+ {
+ 	struct goodix_ys *ts = dev_get_drvdata(dev);
+ 
++	if (ts->state == GOODIX_YS_GESTURE)
++		disable_irq_wake(ts->client->irq);
++	ts->fod_since = jiffies;
+ 	schedule_delayed_work(&ts->resume_work,
+ 			      msecs_to_jiffies(GOODIX_YS_WAKE_DELAY_MS));
+ 	return 0;
+@@ -215,6 +330,49 @@ static int goodix_ys_resume(struct devic
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(goodix_ys_pm_ops, goodix_ys_suspend, goodix_ys_resume);
+ 
++/* 1: a finger on the fingerprint area wakes the system (gesture mode in suspend) */
++static ssize_t fod_wake_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", ts->fod_wake);
++}
++
++static ssize_t fod_wake_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t len)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++	ts->fod_wake = val;
++	return len;
++}
++static DEVICE_ATTR_RW(fod_wake);
++
++/* presses of the fingerprint area in suspend: count, x, y, overlap of the last */
++static ssize_t fod_press_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++
++	guard(mutex)(&ts->lock);
++	return sysfs_emit(buf, "%u %u %u %u\n", ts->fod_count, ts->fod_x,
++			  ts->fod_y, ts->fod_overlap);
++}
++static DEVICE_ATTR_RO(fod_press);
++
++static struct attribute *goodix_ys_attrs[] = {
++	&dev_attr_fod_wake.attr,
++	&dev_attr_fod_press.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(goodix_ys);
++
+ static int goodix_ys_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -227,6 +385,10 @@ static int goodix_ys_probe(struct i2c_cl
+ 		return -ENOMEM;
+ 	ts->client = client;
+ 	i2c_set_clientdata(client, ts);
++	ret = devm_mutex_init(dev, &ts->lock);
++	if (ret)
++		return ret;
++	device_init_wakeup(dev, true);
+ 
+ 	ret = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(goodix_ys_supplies),
+ 					     goodix_ys_supplies);
+@@ -300,6 +462,7 @@ static struct i2c_driver goodix_ys_drive
+ 	.driver = {
+ 		.name = "goodix-yellowstone",
+ 		.of_match_table = goodix_ys_of_match,
++		.dev_groups = goodix_ys_groups,
+ 		.pm = pm_sleep_ptr(&goodix_ys_pm_ops),
+ 	},
+ 	.probe = goodix_ys_probe,

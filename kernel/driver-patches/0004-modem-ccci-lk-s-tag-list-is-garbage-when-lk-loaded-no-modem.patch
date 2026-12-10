@@ -1,0 +1,34 @@
+Subject: modem-ccci: lk's tag list is garbage when lk loaded no modem
+
+A charger plugged into the phone while it is off makes lk start it for
+power-off charging: no md1img, and the tag region is not written. The
+list walk checked off + 76 <= size and data_offset + 4 > size in u32: a
+"next" near 2^32 wrapped past the check and the memcpy() faulted in
+ccci_probe() (Oops at lk_tag_u32+0x68, panic, and the reboot that followed
+happened to be a normal boot). Compared without sums now: the probe fails
+with "no md1img tag from lk" as in a recovery boot.
+
+---
+diff --color -urp a/drivers/modem-ccci/core.c b/drivers/modem-ccci/core.c
+--- a/drivers/modem-ccci/core.c	2026-11-17 04:45:01.822161870 +0100
++++ b/drivers/modem-ccci/core.c	2026-11-17 04:45:01.843844458 +0100
+@@ -487,12 +487,17 @@ static int lk_tag_u32(struct ccci_md *md
+ 
+ 	if (!base)
+ 		return -ENOMEM;
+-	for (i = 0; i < 64 && off + 76 <= LK_TAGS_SIZE; i++) {
++	/*
++	 * No sums that can wrap: lk leaves the region unwritten when it loads
++	 * no modem (power-off charging boot), and a "next" of 0xffffffc0 from
++	 * that garbage passed off + 76 <= size and faulted in the memcpy().
++	 */
++	for (i = 0; i < 64 && off <= LK_TAGS_SIZE - 76; i++) {
+ 		char tag[64];
+ 
+ 		memcpy(tag, base + off, sizeof(tag));
+ 		memcpy(t, base + off + 64, sizeof(t));
+-		if (!tag[0] || t[0] + 4 > LK_TAGS_SIZE)
++		if (!tag[0] || t[0] > LK_TAGS_SIZE - 4)
+ 			break;
+ 		if (!strncmp(tag, name, sizeof(tag))) {
+ 			memcpy(val, base + t[0], 4);

@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Primary module of AOSP's AIDL audio HAL (StreamPrimary on tinyalsa) for
+     the mt8192_mt6359 "cezanne" card. A "CARD_<n>_DEV_<m>" device address
+     selects the PCM: CARD_0_DEV_0 = DL1 (Playback_1, I2S3 to the CS35L41
+     amps). Built-in mics always get the address "bottom" from the HAL's XML
+     converter: capture uses ro.vendor.audio.primary.in_device = 10 = UL1
+     (Capture_1, MT6359 ADCs; patch to hardware/interfaces). Routing:
+     mixer_paths.xml, applied by the HAL per device (patch); the back mic
+     ("back" address, also PCM 10) is what Android's camcorder source takes. Earpiece and the
+     wired devices have no address: PCM 0 / 10 by direction. The wired
+     devices come from the "cezanne Headset Jack" input device
+     (config_useDevInputEventForAudioJack). 48 kHz
+     stereo only: AudioFlinger converts for other configs. Calls: the modem's
+     speech PCM is wired to the AFE, so Telephony Rx / Tx have device to
+     device routes (hardware patches; the HAL switches the modem's speech
+     path and the voice mixer paths by them, patch to hardware/interfaces).
+     The call's device ports carry a profile: the HAL sizes a device to
+     device patch from its sink's config. -->
+<module name="primary" halVersion="3.0">
+    <attachedDevices>
+        <item>Speaker</item>
+        <item>Earpiece</item>
+        <item>Built-In Mic</item>
+        <item>Built-In Back Mic</item>
+        <item>Telephony Tx</item>
+        <item>Telephony Rx</item>
+    </attachedDevices>
+    <defaultOutputDevice>Speaker</defaultOutputDevice>
+    <mixPorts>
+        <mixPort name="primary output" role="source" flags="AUDIO_OUTPUT_FLAG_PRIMARY">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </mixPort>
+        <mixPort name="primary input" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </mixPort>
+        <!-- A call on this module's devices uses the device to device routes below.
+             To a Bluetooth headset (the bluetooth module's SCO ports) the framework
+             bridges it through these: the modem's downlink read from Capture_2
+             (UL2 <- PCM 2), its uplink written to Playback_2 (DL2 -> PCM 2); 48 kHz
+             as the speech PCM runs (patch to hardware/interfaces). Without them the
+             policy would also take Telephony Tx / Rx as unavailable. -->
+        <mixPort name="telephony_tx" role="source">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </mixPort>
+        <mixPort name="telephony_rx" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </mixPort>
+    </mixPorts>
+    <devicePorts>
+        <devicePort tagName="Speaker" type="AUDIO_DEVICE_OUT_SPEAKER" role="sink"
+                    address="CARD_0_DEV_0">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Earpiece" type="AUDIO_DEVICE_OUT_EARPIECE" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Wired Headset" type="AUDIO_DEVICE_OUT_WIRED_HEADSET" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Wired Headphones" type="AUDIO_DEVICE_OUT_WIRED_HEADPHONE" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Telephony Tx" type="AUDIO_DEVICE_OUT_TELEPHONY_TX" role="sink"
+                    address="CARD_0_DEV_2">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+        </devicePort>
+        <!-- the camera-side microphone (MIUI's BackMic): the camcorder source -->
+        <devicePort tagName="Built-In Back Mic" type="AUDIO_DEVICE_IN_BACK_MIC" role="source">
+        </devicePort>
+        <devicePort tagName="Wired Headset Mic" type="AUDIO_DEVICE_IN_WIRED_HEADSET" role="source">
+        </devicePort>
+        <devicePort tagName="Telephony Rx" type="AUDIO_DEVICE_IN_TELEPHONY_RX" role="source"
+                    address="CARD_0_DEV_11">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </devicePort>
+    </devicePorts>
+    <routes>
+        <route type="mix" sink="Speaker" sources="primary output,Telephony Rx"/>
+        <route type="mix" sink="Earpiece" sources="primary output,Telephony Rx"/>
+        <route type="mix" sink="Wired Headset" sources="primary output,Telephony Rx"/>
+        <route type="mix" sink="Wired Headphones" sources="primary output,Telephony Rx"/>
+        <route type="mix" sink="primary input" sources="Built-In Mic,Built-In Back Mic,Wired Headset Mic"/>
+        <route type="mix" sink="telephony_rx" sources="Telephony Rx"/>
+        <route type="mix" sink="Telephony Tx" sources="telephony_tx,Built-In Mic,Wired Headset Mic"/>
+    </routes>
+</module>

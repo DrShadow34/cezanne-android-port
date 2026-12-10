@@ -1,0 +1,46 @@
+// Hardware video codecs of the Redmi K30 Ultra as Codec2 component stores in
+// one process: "default1", the decoders on cezanne-vdec (V4L2 stateless)
+// through libczvd (FFmpeg + VA-API, ../../cezanne-video), and "default",
+// external/v4l2_codec2's store for the H.264 encoder on cezanne-venc.
+
+cc_binary {
+    name: "vendor.cezanne.media.c2-service",
+    vendor: true,
+    relative_install_path: "hw",
+    defaults: ["libcodec2-aidl-defaults"],
+    srcs: [
+        "DecodeComponent.cpp",
+        "service.cpp",
+    ],
+    header_libs: [
+        "libarect_headers",
+        "libnativewindow_headers",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "libcutils",
+        "libczvd",
+        "liblog",
+        "libsfplugin_ccodec_utils",
+        "libstagefright_foundation",
+        "libutils",
+        "//external/v4l2_codec2:libv4l2_codec2_components",
+        "//external/v4l2_codec2:libv4l2_codec2_v4l2",
+    ],
+    static_libs: ["libyuv"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    init_rc: ["vendor.cezanne.media.c2-service.rc"],
+    vintf_fragments: ["vendor.cezanne.media.c2-service.xml"],
+}
+
+prebuilt_etc {
+    name: "cezanne_media_codecs.xml",
+    vendor: true,
+    src: "media_codecs.xml",
+    filename: "media_codecs.xml",
+}

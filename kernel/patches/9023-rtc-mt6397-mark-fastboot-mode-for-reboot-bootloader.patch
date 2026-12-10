@@ -1,0 +1,94 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] rtc: mt6397: mark fastboot mode for "reboot bootloader"
+
+MediaTek's lk enters fastboot mode when RTC_PDN1 bit 13 is set and
+clears it again; the BSP kernel sets it from its restart path for the
+"bootloader" command. Without it `adb reboot bootloader` restarts into
+Android. Set it from a reboot notifier when the RTC is shared with the
+BSP (mediatek,year-base-1968).
+
+---
+diff --git a/include/linux/mfd/mt6397/rtc.h b/include/linux/mfd/mt6397/rtc.h
+--- a/include/linux/mfd/mt6397/rtc.h
++++ b/include/linux/mfd/mt6397/rtc.h
+@@ -57,6 +57,9 @@
+ #define RTC_AL_MTH_MASK        0x000f
+ #define RTC_AL_YEA_MASK        0x007f
+ 
++#define RTC_PDN1               0x002c
++#define RTC_PDN1_FAST_BOOT     BIT(13)
++
+ #define RTC_PDN2               0x002e
+ #define RTC_PDN2_PWRON_ALARM   BIT(4)
+ 
+@@ -76,6 +79,7 @@
+ 	int                     irq;
+ 	u32                     addr_base;
+ 	int                     year_base;
++	struct notifier_block   reboot_nb;
+ 	const struct mtk_rtc_data *data;
+ };
+ 
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -12,6 +12,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+ #include <linux/mfd/mt6397/rtc.h>
+@@ -244,6 +245,32 @@
+ 	.set_alarm  = mtk_rtc_set_alarm,
+ };
+ 
++/*
++ * MediaTek's lk starts fastboot mode when RTC_PDN1 bit 13 is set (and
++ * clears it); their Android kernels set it for "reboot bootloader".
++ */
++static int mtk_rtc_reboot_notify(struct notifier_block *nb,
++				 unsigned long action, void *cmd)
++{
++	struct mt6397_rtc *rtc = container_of(nb, struct mt6397_rtc, reboot_nb);
++	int ret;
++
++	if (action != SYS_RESTART || !cmd || strcmp(cmd, "bootloader"))
++		return NOTIFY_DONE;
++
++	mutex_lock(&rtc->lock);
++	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
++				 RTC_PDN1_FAST_BOOT, RTC_PDN1_FAST_BOOT);
++	if (!ret)
++		ret = mtk_rtc_write_trigger(rtc);
++	mutex_unlock(&rtc->lock);
++	if (ret)
++		pr_err("rtc-mt6397: could not mark fastboot mode: %d\n", ret);
++	else
++		pr_info("rtc-mt6397: fastboot mode at the next boot\n");
++	return NOTIFY_DONE;
++}
++
+ static int mtk_rtc_probe(struct platform_device *pdev)
+ {
+ 	struct resource *res;
+@@ -291,12 +318,17 @@
+ 	rtc->rtc_dev->ops = &mtk_rtc_ops;
+ 	/*
+ 	 * MediaTek's Android kernels and bootloaders store the year counted
+-	 * from 1968; keep that encoding when sharing the RTC with them.
++	 * from 1968; keep that encoding when sharing the RTC with them, and
++	 * their flag for "reboot bootloader".
+ 	 */
+ 	if (device_property_read_bool(&pdev->dev, "mediatek,year-base-1968")) {
+ 		rtc->year_base = 68;
+ 		rtc->rtc_dev->range_min = mktime64(1968, 1, 1, 0, 0, 0);
+ 		rtc->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
++		rtc->reboot_nb.notifier_call = mtk_rtc_reboot_notify;
++		ret = devm_register_reboot_notifier(&pdev->dev, &rtc->reboot_nb);
++		if (ret)
++			return ret;
+ 	} else {
+ 		rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
+ 		rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 17:50:00 +0100
+Subject: [PATCH] MediaProfiles JNI: the instance asked for every time
+
+It kept the first pointer, the zygote's: with frameworks/av's instance
+made again when media.settings.xml changes the calls go to the current
+one.
+---
+diff --git a/media/jni/android_media_MediaProfiles.cpp b/media/jni/android_media_MediaProfiles.cpp
+--- a/media/jni/android_media_MediaProfiles.cpp
++++ b/media/jni/android_media_MediaProfiles.cpp
+@@ -29,7 +29,12 @@
+ using namespace android;
+ 
+ static Mutex sLock;
+-MediaProfiles *sProfiles = NULL;
++/*
++ * Asked every time: MediaProfiles makes its instance again when the file
++ * media.settings.xml names has changed, and this process' first one may be
++ * the zygote's.
++ */
++#define sProfiles (MediaProfiles::getInstance())
+ 
+ // This function is called from a static block in MediaProfiles.java class,
+ // which won't run until the first time an instance of this class is used.
+@@ -39,9 +44,7 @@
+     ALOGV("native_init");
+     Mutex::Autolock lock(sLock);
+ 
+-    if (sProfiles == NULL) {
+-        sProfiles = MediaProfiles::getInstance();
+-    }
++    (void)MediaProfiles::getInstance();
+ }
+ 
+ static jint

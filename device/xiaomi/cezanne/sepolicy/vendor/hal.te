@@ -1,0 +1,88 @@
+# Stage 2: what our HALs do beyond the platform's rules for their domains,
+# from their denials while permissive (boot, camera, video, hotspot,
+# Bluetooth and NFC toggles, vibration, screen off / on; 2026-11-17).
+
+# lights: the AW2015s' and the flash LEDs' sysfs. The service runs as root
+# (its .rc): the files are root's, "pattern" only exists while the pattern
+# trigger is set, and DAC override is not for a HAL.
+allow hal_light_default sysfs_leds:dir r_dir_perms;
+allow hal_light_default sysfs_leds:file rw_file_perms;
+get_prop(hal_light_default, vendor_cezanne_prop)
+
+# vibrator: AW8697 force feedback through its input device
+allow hal_vibrator_default input_device:dir r_dir_perms;
+allow hal_vibrator_default input_device:chr_file rw_file_perms;
+
+# sensors: the hub's /dev/hf_manager and the touch controller's gesture nodes
+allow hal_sensors_default sensors_device:chr_file rw_file_perms;
+# EPOLLWAKEUP on the hub's device: awake until its events are read
+allow hal_sensors_default self:capability2 block_suspend;
+allow hal_sensors_default sysfs_cezanne_touch:dir r_dir_perms;
+allow hal_sensors_default sysfs_cezanne_touch:file rw_file_perms;
+# direct channels in gralloc buffers: the mapper (it asks for the allocator's
+# declaration), the buffers' GPU node
+hal_client_domain(hal_sensors_default, hal_graphics_allocator)
+allow hal_sensors_default hal_graphics_allocator:fd use;
+allow hal_sensors_default gpu_device:dir r_dir_perms;
+allow hal_sensors_default gpu_device:chr_file rw_file_perms;
+
+# thermal (Pixel's HAL): the kernel's zones and cooling devices, uevents,
+# hints to the power HAL
+allow hal_thermal_default sysfs_thermal:dir r_dir_perms;
+allow hal_thermal_default sysfs_thermal:file rw_file_perms;
+allow hal_thermal_default sysfs_thermal:lnk_file r_file_perms;
+allow hal_thermal_default sysfs:dir r_dir_perms;
+allow hal_thermal_default self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+hal_client_domain(hal_thermal_default, hal_power)
+
+# power (libperfmgr): the nodes of powerhint.json, ADPF's scheduling of app
+# threads, the thermal HAL
+allow hal_power_default self:capability sys_nice;
+allow hal_power_default { appdomain system_server surfaceflinger }:process setsched;
+# (apps run at their own MLS categories: the scheduling of their threads
+# crosses them)
+typeattribute hal_power_default mlstrustedsubject;
+allow hal_power_default sysfs_cezanne_touch:dir search;
+allow hal_power_default sysfs_cezanne_touch:file rw_file_perms;
+allow hal_power_default sysfs_devices_system_cpu:file rw_file_perms;
+allow hal_power_default sysfs_gpu:dir r_dir_perms;
+allow hal_power_default sysfs_gpu:file rw_file_perms;
+hal_client_domain(hal_power_default, hal_thermal)
+
+# Wi-Fi HAL: the driver's control node (power, AP / P2P mode), its netlink
+# socket, the driver state property
+allow hal_wifi_default cezanne_wifi_device:chr_file rw_file_perms;
+allow hal_wifi_default self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+dontaudit hal_wifi_default self:capability sys_module;
+set_prop(hal_wifi_default, vendor_wlan_prop)
+allow hal_wifi_supplicant_default self:capability { setuid setgid };
+
+# composer (drm_hwcomposer): the allocator, hotplug uevents, the panel's
+# backlight / doze / HBM nodes
+hal_client_domain(hal_graphics_composer_default, hal_graphics_allocator)
+allow hal_graphics_composer_default self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+allow hal_graphics_composer_default sysfs:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_cezanne_panel:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_cezanne_panel:file rw_file_perms;
+allow hal_graphics_composer_default sysfs_cezanne_panel:lnk_file r_file_perms;
+
+# health: the charger's power supplies are typed like the battery's
+r_dir_file(hal_health_default, sysfs_batteryinfo)
+
+# face unlock: the front camera through the camera service (vendor NDK
+# client), frames in graphic buffers, the template in /data/vendor_de/
+# <user>/facedata
+allow hal_face_default fwk_camera_service:service_manager find;
+binder_call(hal_face_default, cameraserver)
+binder_call(cameraserver, hal_face_default)
+allow hal_face_default hal_graphics_allocator:fd use;
+allow hal_face_default face_vendor_data_file:dir create_dir_perms;
+allow hal_face_default face_vendor_data_file:file create_file_perms;
+# seen while enrolling and unlocking (2026-11-17): gralloc, the GPU node of
+# the buffers, Settings' preview surface
+hal_client_domain(hal_face_default, hal_graphics_allocator)
+allow hal_face_default gpu_device:chr_file rw_file_perms;
+binder_call(hal_face_default, system_app)
+
+# camera: the hub's gyroscope for video stabilisation (Eis)
+allow hal_camera_default sensors_device:chr_file rw_file_perms;

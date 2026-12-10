@@ -1,0 +1,10 @@
+# the APU's networks for system callers; the Python worker it starts
+# (cezanne-aid) is root as well: /dev/cezanne-apu stays root's
+on post-fs-data
+    mkdir /data/vendor/cezanne-ai 0700 root root
+
+service vendor.cezanne-ai /vendor/bin/hw/vendor.cezanne.ai-service
+    class hal
+    user root
+    group root system wakelock
+    task_profiles ServiceCapacityLow

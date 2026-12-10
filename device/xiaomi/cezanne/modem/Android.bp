@@ -1,0 +1,18 @@
+// Modem (MT6885 MD1): cezanne-modemd, the Arch port's daemon of the same
+// name: the MD's NVRAM file service and RPC over the cezanne_ccci driver,
+// MD boot, SIM power-up on the AT port
+cc_binary {
+    name: "cezanne-modemd",
+    vendor: true,
+    init_rc: ["cezanne-modemd.rc"],
+    srcs: ["cezanne-modemd.c"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-missing-field-initializers",
+    ],
+    conlyflags: ["-std=gnu11"],
+}

@@ -1,0 +1,12 @@
+[binaries]
+ar = '@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+c = ['@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang']
+c_ld = 'lld'
+strip = '@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=@PC@', 'PKG_CONFIG_SYSROOT_DIR=', 'pkg-config']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

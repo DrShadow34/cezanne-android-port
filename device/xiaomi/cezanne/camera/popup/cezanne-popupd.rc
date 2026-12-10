@@ -1,0 +1,6 @@
+# after post-fs-data: the calibration comes from vendor.cezanne-tee's copy
+service vendor.cezanne-popupd /vendor/bin/cezanne-popupd
+    class main
+    user root
+    group root system
+    task_profiles ServiceCapacityLow

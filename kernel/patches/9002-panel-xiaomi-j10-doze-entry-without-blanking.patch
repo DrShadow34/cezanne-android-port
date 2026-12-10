@@ -1,0 +1,62 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] panel-xiaomi-j10: doze entry without blanking
+
+The BSP's doze entry (panel_doze_aod_table) turns the display off around
+the mode change: ~90 ms black, a visible black frame when Android's AOD
+switches the panel to doze under its clock (user). Entering without the
+display off / on leaves one frame of the switch visible (brighter or
+dimmer): tried and no better were the mode commands in other subsets or
+orders, the register update (f7 03) after them, and the entry timed from
+the panel's TE at several points of the scan (user, 2026-11-15).
+doze_blank (module parameter) restores the BSP's entry. The exit still
+blanks (it goes to the lock screen anyway).
+
+Android-only (android17-cezanne kernel/patches).
+---
+--- a/drivers/gpu/drm/panel/panel-xiaomi-j10-38-08-0a.c	2026-11-15 15:02:32.115372730 +0100
++++ b/drivers/gpu/drm/panel/panel-xiaomi-j10-38-08-0a.c	2026-11-15 15:02:32.133623777 +0100
+@@ -637,6 +637,18 @@
+ 		ctx->hbm_applied = mode;
+ }
+ 
++/*
++ * The BSP's doze entry turns the display off around the mode change (40 ms
++ * + the commands, ~90 ms black): a black frame when Android's AOD switches
++ * the panel to doze under its clock. Without it one frame of the switch
++ * still shows (brighter or dimmer; the same at any point of the scan, timed
++ * from TE, and with any subset of the mode commands or f7 03 after them).
++ * doze_blank restores the BSP's entry.
++ */
++static bool doze_blank;
++module_param(doze_blank, bool, 0644);
++MODULE_PARM_DESC(doze_blank, "doze entry with the display off around it, as the BSP");
++
+ /* BSP panel_doze_enable / panel_set_nolp; called with ctx->lock held */
+ static int j10_doze_set(struct j10_panel *ctx, int doze)
+ {
+@@ -651,8 +663,11 @@
+ 		/* brightness change only (BSP panel_set_aod_light_mode) */
+ 		mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, aod, sizeof(aod));
+ 	} else if (doze) {
++		const bool blank = READ_ONCE(doze_blank);
++
+ 		mtk_drm_set_output_gain(4096);
+-		mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
++		if (blank)
++			mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x05);	/* checksum off */
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xec, 0x20);
+@@ -661,8 +676,10 @@
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xd8, 0x50, 0x00);
+ 		mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, aod, sizeof(aod));
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+-		mipi_dsi_msleep(&dsi_ctx, 40);
+-		mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++		if (blank) {
++			mipi_dsi_msleep(&dsi_ctx, 40);
++			mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++		}
+ 	} else if (ctx->doze) {
+ 		mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);

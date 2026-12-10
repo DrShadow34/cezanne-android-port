@@ -1,0 +1,168 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] usb: mtu3: park the device MAC without a Type-C partner
+
+VBUS is forced valid in the device MAC on this board ("mediatek,
+force-vbus": the cable's VBUS goes to the charger, not to the PHY), so
+the MAC never saw the cable go. Off the cable the gadget stayed
+"configured" with nobody on the bus, and the runtime PM reference the
+link interrupt takes at a connect was never dropped: with 9021 the xHCI
+child runtime-suspended after an unplug, mtu3 itself stayed active and
+its ssusb gate (infracfg_ao CG_2) kept the SPM's dram / bus26m / syspll
+idle levels blocked.
+
+When the role switch reports no partner in device mode, the device MAC
+is now parked (mtu3_stop: interrupts off, pull-up off, powered down) and
+the gadget disconnected as the link interrupt does when a host leaves,
+dropping that reference. The next attach as a device starts the MAC
+again (mtu3_start), so the host sees a fresh pull-up and enumerates; an
+attach as host finds it stopped already. System sleep doesn't toggle the
+pull-up of a parked MAC.
+
+The link interrupt took or dropped that reference per speed event: a
+start of the MAC reports "unknown" before anything connects, so every
+re-attach dropped one reference nobody held ("Runtime PM usage count
+underflow" at the next park, the controller free to suspend under a
+gadget in use). It now counts transitions: one reference per connection.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff --git a/drivers/usb/mtu3/mtu3.h b/drivers/usb/mtu3/mtu3.h
+--- a/drivers/usb/mtu3/mtu3.h
++++ b/drivers/usb/mtu3/mtu3.h
+@@ -272,6 +272,8 @@
+ 	bool no_partner;
+ 	/* runtime PM references held while a Type-C partner is attached */
+ 	bool partner_held;
++	/* device MAC stopped while no partner is attached (forced VBUS) */
++	bool dev_parked;
+ 	struct device *xhci_dev;
+ 	struct dentry *dbgfs_root;
+ 	/* usb wakeup for host mode */
+diff --git a/drivers/usb/mtu3/mtu3_core.c b/drivers/usb/mtu3/mtu3_core.c
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -673,6 +673,7 @@
+ {
+ 	void __iomem *mbase = mtu->mac_base;
+ 	enum usb_device_speed udev_speed;
++	bool was_connected;
+ 	u32 maxpkt = 64;
+ 	u32 link;
+ 	u32 speed;
+@@ -723,13 +724,22 @@
+ 	mtu->g.speed = udev_speed;
+ 	mtu->g.ep0->maxpacket = maxpkt;
+ 	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
++	was_connected = mtu->connected;
+ 	mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
+ 
++	/*
++	 * One runtime PM reference per connection: a start of the MAC also
++	 * reports "unknown" (nothing connected yet) and a reset may report
++	 * the speed again; counted per event, the first dropped a reference
++	 * nobody held (usage count underflow after each re-attach).
++	 */
+ 	if (udev_speed == USB_SPEED_UNKNOWN) {
+ 		mtu3_gadget_disconnect(mtu);
+-		pm_runtime_put(mtu->dev);
++		if (was_connected)
++			pm_runtime_put(mtu->dev);
+ 	} else {
+-		pm_runtime_get(mtu->dev);
++		if (!was_connected)
++			pm_runtime_get(mtu->dev);
+ 		mtu3_ep0_setup(mtu);
+ 	}
+ 
+@@ -1063,8 +1073,8 @@
+ 	if (mtu->connected && PMSG_IS_AUTO(msg))
+ 		return -EBUSY;
+ 
+-	/* Perform soft disconnect for system suspend */
+-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
++	/* Perform soft disconnect for system suspend (not of a parked MAC) */
++	if (mtu->softconnect && mtu->is_active && !PMSG_IS_AUTO(msg))
+ 		mtu3_dev_on_off(mtu, 0);
+ 
+ 	mtu3_dev_suspend(mtu);
+@@ -1101,7 +1111,7 @@
+ 	mtu3_dev_resume(mtu);
+ 
+ 	/* Restore soft connect for system resume */
+-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
++	if (mtu->softconnect && mtu->is_active && !PMSG_IS_AUTO(msg))
+ 		mtu3_dev_on_off(mtu, 1);
+ 
+ 	return 0;
+diff --git a/drivers/usb/mtu3/mtu3_dr.c b/drivers/usb/mtu3/mtu3_dr.c
+--- a/drivers/usb/mtu3/mtu3_dr.c
++++ b/drivers/usb/mtu3/mtu3_dr.c
+@@ -182,6 +182,48 @@
+ 	ssusb->partner_held = partner;
+ }
+ 
++/*
++ * VBUS is forced valid in the device MAC ("mediatek,force-vbus": the
++ * cable's VBUS goes to the charger, not to the PHY), so the MAC never sees
++ * the cable go: the gadget stayed connected ("configured") with nobody on
++ * the bus, and the runtime PM reference its link interrupt takes at a
++ * connect was never dropped, which kept the controller up off the cable.
++ * With the Type-C partner gone, park the device MAC (pull-up off, powered
++ * down) and disconnect the gadget as the link interrupt does when a host
++ * leaves; the next attach as a device starts it again.
++ */
++static void ssusb_gadget_park(struct ssusb_mtk *ssusb, bool park)
++{
++	struct mtu3 *mtu = ssusb->u3d;
++	unsigned long flags;
++	bool was;
++
++	if (!mtu || !ssusb->force_vbus || ssusb->is_host ||
++	    park == ssusb->dev_parked)
++		return;
++
++	if (!park) {
++		mtu3_start(mtu);
++		ssusb->dev_parked = false;
++		return;
++	}
++
++	mtu3_stop(mtu);
++	synchronize_irq(mtu->irq);
++
++	spin_lock_irqsave(&mtu->lock, flags);
++	was = mtu->connected;
++	if (was) {
++		mtu->connected = 0;
++		mtu->g.speed = USB_SPEED_UNKNOWN;
++		mtu3_gadget_disconnect(mtu);
++	}
++	spin_unlock_irqrestore(&mtu->lock, flags);
++	if (was)
++		pm_runtime_put(mtu->dev);
++	ssusb->dev_parked = true;
++}
++
+ static void ssusb_mode_sw_work(struct work_struct *work)
+ {
+ 	struct otg_switch_mtk *otg_sx =
+@@ -217,7 +259,9 @@
+ 	switch (desired_role) {
+ 	case USB_ROLE_HOST:
+ 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
+-		mtu3_stop(mtu);
++		if (!ssusb->dev_parked)
++			mtu3_stop(mtu);
++		ssusb->dev_parked = false;	/* stopped as the host's */
+ 		switch_port_to_host(ssusb);
+ 		ssusb_set_vbus(otg_sx, 1);
+ 		ssusb->is_host = true;
+@@ -243,6 +287,8 @@
+ 	}
+ 	pm_runtime_put(ssusb->dev);
+ out:
++	/* no-op unless a device-mode MAC changes park state */
++	ssusb_gadget_park(ssusb, !partner);
+ 	if (!partner)
+ 		ssusb_partner_hold(ssusb, false);
+ }

@@ -1,0 +1,32 @@
+# Rules for the platform's private domains on this device (the vendor
+# policy cannot name them).
+
+# CezanneParts' own properties
+set_prop(system_app, cezanne_settings_prop)
+
+# minigbm's mapper is declared as "mapper/minigbm": every process with
+# graphics buffers asks the service manager for it (those the platform's
+# neverallows keep from the service manager's vendor side excepted)
+allow {
+    domain
+    -init
+    -vendor_init
+    -app_zygote
+    -webview_zygote
+    -native_app_zygote
+    -isolated_app_all
+    -hal_configstore_server
+} hal_graphics_mapper_service:service_manager find;
+
+# ro.vendor.build.uuid / .version.sdk_full and their odm / vendor_dlkm
+# kin have no context of their own on this platform (vendor_default_prop);
+# Build reads them in system_server, a codec process too. Harmless: the
+# values are informational.
+dontaudit { system_server mediaswcodec cameraserver } vendor_default_prop:file r_file_perms;
+
+# block device attributes under the UFS host: partition numbers for fsck,
+# I/O statistics for storaged, queue settings from init.rc
+r_dir_file({ fsck storaged }, sysfs_cezanne_block)
+allow init sysfs_cezanne_block:file w_file_perms;
+allow vold sysfs_cezanne_block:dir r_dir_perms;
+allow vold sysfs_cezanne_block:file rw_file_perms;

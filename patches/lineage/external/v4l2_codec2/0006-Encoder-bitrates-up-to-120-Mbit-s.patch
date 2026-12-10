@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 16:00:00 +0100
+Subject: [PATCH] Encoder: bitrates up to 120 Mbit/s
+
+Above 50 Mbit/s (the limit of H.264 level 4.1) the bitrate was refused
+and stayed at the default, 64 kbit/s: a 3840x2160 recording at 60 frames
+a second asked for 60 Mbit/s and came out at 0.8, all blocks.
+---
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -38,9 +38,9 @@
+ // The default output bitrate in bits per second. Use the max bitrate of AVC Level1.0 as default.
+ constexpr uint32_t kDefaultBitrate = 64000;
+ 
+-// The maximal output bitrate in bits per second. It's the max bitrate of AVC Level4.1.
+-// TODO: increase this in the future for supporting higher level/resolution encoding.
+-constexpr uint32_t kMaxBitrate = 50000000;
++// The maximal output bitrate in bits per second: what a 3840x2160 stream at 60 frames a
++// second may ask for (HEVC level 6.1's limit). Beyond it the setting is refused whole.
++constexpr uint32_t kMaxBitrate = 120000000;
+ }  // namespace
+ 
+ //static

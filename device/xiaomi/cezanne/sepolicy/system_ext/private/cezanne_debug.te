@@ -1,0 +1,16 @@
+# Tester builds' debug collector (tester/cezanne-debug.sh, started by init
+# from post-fs-data): reads logs, dumpsys, partitions, writes Download.
+# Permissive and only in debuggable variants (a tester build is userdebug);
+# a user build has the type without rules and nothing that enters it.
+type cezanne_debug, domain, coredomain;
+type cezanne_debug_exec, system_file_type, exec_type, file_type;
+init_daemon_domain(cezanne_debug)
+userdebug_or_eng(`
+  permissive cezanne_debug;
+  # its dumpsys / cmd (pm, settings): system_server and the phone process
+  # write into its pipes and read the APK it hands pm (as for adb shell)
+  allow { system_server radio } cezanne_debug:fd use;
+  allow { system_server radio } cezanne_debug:fifo_file { read write append getattr };
+  # cmd: the result receiver and shell callback live in its process
+  allow { system_server radio } cezanne_debug:binder { call transfer };
+')

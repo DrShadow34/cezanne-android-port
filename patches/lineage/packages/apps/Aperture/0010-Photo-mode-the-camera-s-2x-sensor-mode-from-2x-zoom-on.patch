@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 20:00:00 +0100
+Subject: [PATCH] Photo mode: the camera's 2x sensor mode from 2x zoom on
+
+Where the camera lists the session key org.cezanne.isp.zoom2 (the HAL's
+mode that reads the middle of the sensor's full-resolution frame), it is
+set while the zoom ratio is 2 or more (back below 1.9) in photo mode;
+the camera service configures the session again on the change.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index e7d8861..6975859 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -212,6 +212,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         CaptureRequest.Key("org.cezanne.isp.$it", Int::class.javaObjectType)
+     }
+     private var lookSupported = false
++
++    /**
++     * The camera HAL's "2x" sensor mode (the middle of the sensor's full-resolution frame,
++     * 15 frames a second): a session key, set in photo mode while the zoom is at 2x or more.
++     * The session is configured again when it changes, as with a lens.
++     */
++    private val zoom2Key = CaptureRequest.Key("org.cezanne.isp.zoom2", Int::class.javaObjectType)
++    private var zoom2Supported = false
++    private var zoom2 = false
+     private val lookPrefs by lazy { getSharedPreferences(Watermark.PREFS, MODE_PRIVATE) }
+     private val styleButton by lazy { findViewById<Button>(R.id.styleButton) }
+     private val toneButton by lazy { findViewById<Button>(R.id.toneButton) }
+@@ -1239,6 +1248,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                     handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_ZOOM_SLIDER), 2000)
+ 
+                     lensSelectorLayout.onZoomRatioChanged(it.zoomRatio)
++                    // The 2x sensor mode from 2x on; back below 1.9x
++                    if (zoom2Supported) {
++                        val want = it.zoomRatio >= if (zoom2) 1.9f else 2f
++                        if (want != zoom2) {
++                            zoom2 = want
++                            applyManualFocus()
++                        }
++                    }
+                 }
+             }
+         }
+@@ -1904,6 +1921,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                     .getCameraCharacteristics(cameraConfiguration.camera.cameraId)
+                     .availableCaptureRequestKeys.any { key -> key.name == lookKeys[0].name }
+             }.getOrDefault(false)
++            zoom2Supported = !video && runCatching {
++                getSystemService(CameraManager::class.java)
++                    .getCameraCharacteristics(cameraConfiguration.camera.cameraId)
++                    .availableSessionKeys.orEmpty().any { key -> key.name == zoom2Key.name }
++            }.getOrDefault(false)
++            zoom2 = zoom2Supported && (viewModel.zoomState.value?.zoomRatio ?: 1f) >= 2f
+             updateLookButtons()
+             camera2CameraControl.setCaptureRequestOptions(options)
+             // ... and the look on top of them
+@@ -2021,6 +2044,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+                 builder.setCaptureRequestOption(lookKeys[i], look(name))
+             }
+         }
++        if (zoom2Supported) {
++            builder.setCaptureRequestOption(zoom2Key, if (zoom2) 1 else 0)
++        }
+         if (burstSupported && viewModel.burstMode.value != CameraViewModel.BURST_NONE) {
+             builder.setCaptureRequestOption(burstModeKey, viewModel.burstMode.value)
+         }

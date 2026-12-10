@@ -1,0 +1,9 @@
+{
+  global:
+    speech_filter_create;
+    speech_filter_process;
+    speech_filter_reference;
+    speech_filter_destroy;
+  local:
+    *;
+};

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Audio policy for AOSP's example AIDL audio HAL; its primary module
+     (primary_audio_policy_configuration.xml) plays and records through
+     tinyalsa on the cezanne card, its usb module on USB audio devices (host
+     mode, e.g. USB-C headsets with a DAC). The HAL creates one IModule per
+     module listed here; audioserver waits for every declared instance: the
+     APEX's VINTF declares default, r_submix and bluetooth, our device manifest
+     adds usb. -->
+<audioPolicyConfiguration version="7.0" xmlns:xi="http://www.w3.org/2001/XInclude">
+    <globalConfiguration speaker_drc_enabled="false"/>
+
+    <modules>
+        <xi:include href="primary_audio_policy_configuration.xml"/>
+        <xi:include href="r_submix_audio_policy_configuration.xml"/>
+        <xi:include href="usb_audio_policy_configuration.xml"/>
+        <xi:include href="bluetooth_audio_policy_configuration.xml"/>
+    </modules>
+
+    <xi:include href="audio_policy_volumes_cezanne.xml"/>
+    <xi:include href="default_volume_tables.xml"/>
+</audioPolicyConfiguration>

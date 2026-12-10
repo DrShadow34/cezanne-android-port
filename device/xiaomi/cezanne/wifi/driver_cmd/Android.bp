@@ -1,0 +1,32 @@
+// wpa_supplicant / hostapd "DRIVER" commands for MediaTek's gen4m driver
+// (BOARD_WPA_SUPPLICANT_PRIVATE_LIB): the framework's suspend mode, packet
+// filters, country code and Bluetooth coexistence requests reach the driver
+// as text commands through the SIOCDEVPRIVATE + 1 ioctl.
+cc_library_static {
+    name: "lib_driver_cmd_cezanne",
+    vendor: true,
+    srcs: ["driver_cmd_nl80211.c"],
+    shared_libs: [
+        "libc",
+        "libcutils",
+    ],
+    cflags: [
+        "-DCONFIG_ANDROID_LOG",
+        "-DCONFIG_P2P",
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-macro-redefined",
+    ],
+    include_dirs: [
+        "external/libnl/include",
+        "external/wpa_supplicant_8/src",
+        "external/wpa_supplicant_8/src/common",
+        "external/wpa_supplicant_8/src/drivers",
+        "external/wpa_supplicant_8/src/l2_packet",
+        "external/wpa_supplicant_8/src/utils",
+        "external/wpa_supplicant_8/src/wps",
+        "external/wpa_supplicant_8/wpa_supplicant",
+    ],
+    defaults: ["wpa_supplicant_cflags_default"],
+}

@@ -1,0 +1,45 @@
+AGC: the exposure within the sensor mode's range from the first frame
+
+The sensor's exposure control keeps the value its last user left: another
+mode's maximum, a manual long exposure. The AGC took it as its starting
+point and, with a picture bright enough as it was, returned before the
+clamp at the end of updateExposure(): the exposure stayed beyond the
+mode's frame. The IMX682 stretches its frame to fit: the 240 fps mode,
+entered after a 120 fps session, ran at 160 (1812 lines in a frame of
+1232).
+---
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -121,6 +121,20 @@
+ 	double &again = frameContext.sensor.gain;
+ 
+ 	/*
++	 * Within this sensor mode's range before anything else: the sensor
++	 * starts with the exposure its last user left (another mode's
++	 * maximum, a manual long one), and a picture bright enough as it is
++	 * returned below without ever bringing it back. Beyond the frame
++	 * the IMX682 stretches the frame: its 240 fps mode ran at 160.
++	 */
++	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
++			      context.configuration.agc.exposureMax);
++	again = std::clamp(again, context.configuration.agc.againMin,
++			   context.configuration.agc.againMax);
++	context.activeState.agc.exposure = exposure;
++	context.activeState.agc.again = again;
++
++	/*
+ 	 * The MSV is about linear in the exposure above its floor of 1:
+ 	 * ExposureValue scales the target's distance from it.
+ 	 */
+@@ -223,7 +237,10 @@
+ 		 * Init active-state from sensor values in case updateExposure()
+ 		 * does not run for the first frame.
+ 		 */
+-		context.activeState.agc.exposure = frameContext.sensor.exposure;
++		context.activeState.agc.exposure =
++			std::clamp(frameContext.sensor.exposure,
++				   context.configuration.agc.exposureMin,
++				   context.configuration.agc.exposureMax);
+ 		context.activeState.agc.again = frameContext.sensor.gain;
+ 		context.activeState.agc.valid = true;
+ 	}

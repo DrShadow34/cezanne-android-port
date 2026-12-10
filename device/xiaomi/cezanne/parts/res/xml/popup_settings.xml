@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+    <PreferenceCategory android:title="@string/lights_category">
+        <SwitchPreference
+            android:key="lights"
+            android:title="@string/lights_title"
+            android:summary="@string/lights_summary"
+            android:defaultValue="true" />
+        <ListPreference
+            android:key="style"
+            android:title="@string/style_title"
+            android:entries="@array/style_entries"
+            android:entryValues="@array/style_values"
+            android:defaultValue="fade"
+            android:dependency="lights" />
+        <ListPreference
+            android:key="color"
+            android:title="@string/color_title"
+            android:entries="@array/color_entries"
+            android:entryValues="@array/color_values"
+            android:defaultValue="00A0FF" />
+    </PreferenceCategory>
+    <PreferenceCategory android:title="@string/screen_category">
+        <ListPreference
+            android:key="screen"
+            android:title="@string/screen_title"
+            android:entries="@array/screen_entries"
+            android:entryValues="@array/screen_values"
+            android:defaultValue="glow" />
+        <Preference
+            android:key="preview"
+            android:title="@string/preview_title"
+            android:summary="@string/preview_summary" />
+    </PreferenceCategory>
+</PreferenceScreen>

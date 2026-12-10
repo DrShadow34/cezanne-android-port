@@ -1,0 +1,44 @@
+// The call uplink's echo cancelling and noise suppression behind the audio
+// HAL's speech filter interface: WebRTC's audio processing (AEC3, the
+// platform's external/webrtc) and RNNoise 0.2 (Xiph, BSD; sources and the
+// built-in model from its release tarball, voice/fetch-voice.sh).
+cc_library_shared {
+    name: "libcezanne_speechfilter",
+    vendor: true,
+    // inside the audio HAL's APEX (hardware/interfaces 0012)
+    apex_available: ["com.android.hardware.audio"],
+    stl: "c++_static",
+    srcs: [
+        "speech_filter.cpp",
+        "rnnoise/src/denoise.c",
+        "rnnoise/src/rnn.c",
+        "rnnoise/src/pitch.c",
+        "rnnoise/src/kiss_fft.c",
+        "rnnoise/src/celt_lpc.c",
+        "rnnoise/src/nnet.c",
+        "rnnoise/src/nnet_default.c",
+        "rnnoise/src/parse_lpcnet_weights.c",
+        "rnnoise/src/rnnoise_data.c",
+        "rnnoise/src/rnnoise_tables.c",
+    ],
+    local_include_dirs: [
+        ".",
+        "rnnoise/include",
+        "rnnoise/src",
+    ],
+    static_libs: [
+        "webrtc_audio_processing",
+        "absl_strings_string_view",
+        "absl_types_optional",
+    ],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-O3",
+        "-fvisibility=hidden",
+        "-Wno-unused-parameter",
+        "-Wno-unused-function",
+        "-Wno-unused-variable",
+        "-Wno-sign-compare",
+    ],
+    version_script: "speech_filter.map",
+}

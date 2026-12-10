@@ -1,0 +1,12 @@
+# Radio HAL: starts with the other HALs, waits for cezanne-modemd's
+# vendor.cezanne.modem.at_ready before it opens the AT port
+service vendor.radio-cezanne /vendor/bin/hw/android.hardware.radio-service.cezanne
+    class hal
+    user radio
+    group radio inet misc system
+    capabilities NET_ADMIN NET_RAW
+
+# the data link follows the MD's interface of the active PDN (RadioData)
+on property:vendor.cezanne.modem.at_ready=1
+    chown radio radio /sys/class/net/wwan0/md_interface
+    chmod 0664 /sys/class/net/wwan0/md_interface

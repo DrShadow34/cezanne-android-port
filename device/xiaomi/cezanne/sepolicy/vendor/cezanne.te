@@ -1,0 +1,37 @@
+# The device's own daemons: a domain each, entered from init by the
+# executable's type. Stage 1 of enforcing: permissive (rules come from what
+# they are seen doing), so that init's domain holds init alone.
+
+type cezanne_modemd, domain;
+type cezanne_modemd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(cezanne_modemd)
+
+type cezanne_popupd, domain;
+type cezanne_popupd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(cezanne_popupd)
+
+# cezanne-dcharge (charge pump / QC)
+type cezanne_charger, domain;
+type cezanne_charger_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(cezanne_charger)
+
+# init.cezanne.*.sh (modules, connsys, audio, charger policy, haptics, TEE,
+# modem preparation) and cezanne-sensor-cal
+type cezanne_script, domain;
+type cezanne_script_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(cezanne_script)
+
+# (the TEE's normal-world daemon runs in the platform's tee domain:
+# domains.te)
+
+# vendor.cezanne.ai (APU runtime, CPython), a binder service for apps
+type cezanne_ai, domain;
+type cezanne_ai_exec, exec_type, vendor_file_type, file_type;
+type cezanne_ai_service, service_manager_type, app_api_service;
+init_daemon_domain(cezanne_ai)
+binder_use(cezanne_ai)
+add_service(cezanne_ai, cezanne_ai_service)
+binder_call(appdomain, cezanne_ai)
+binder_call(cezanne_ai, appdomain)
+binder_call(system_server, cezanne_ai)
+allow { appdomain -isolated_app_all } cezanne_ai_service:service_manager find;

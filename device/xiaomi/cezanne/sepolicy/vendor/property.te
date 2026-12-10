@@ -1,0 +1,7 @@
+vendor_public_prop(vendor_cezanne_prop)
+# the Wi-Fi HAL's driver / firmware version (vendor.wlan.*)
+vendor_internal_prop(vendor_wlan_prop)
+# NXP's NFC HAL (vendor.nfc.*)
+vendor_internal_prop(vendor_nfc_prop)
+# thermal_symlinks' vendor.thermal.link_ready
+vendor_internal_prop(vendor_cezanne_thermal_prop)

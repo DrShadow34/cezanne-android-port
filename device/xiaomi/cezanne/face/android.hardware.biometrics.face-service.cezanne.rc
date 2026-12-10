@@ -1,0 +1,7 @@
+# system: /data/vendor_de/<user>/facedata is system's (vold); the camera
+# through the camera service
+service vendor.face-cezanne /vendor/bin/hw/android.hardware.biometrics.face-service.cezanne
+    class late_start
+    user system
+    group system
+    interface aidl android.hardware.biometrics.face.IFace/default

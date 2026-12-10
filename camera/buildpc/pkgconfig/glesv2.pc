@@ -1,0 +1,5 @@
+Name: glesv2
+Description: Android GLES (NDK)
+Version: 3.2
+Libs: -lGLESv2
+Cflags:

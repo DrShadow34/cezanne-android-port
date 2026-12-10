@@ -1,0 +1,28 @@
+# Modem (MT6885 MD1 on the cezanne_ccci driver): init.cezanne.modem.sh loads
+# the driver and keeps a copy of the stock NVRAM partitions in
+# /data/vendor/modem/root (the partitions are only read); cezanne-modemd then
+# serves the MD's file service and RPC, boots it and powers the SIM up
+service vendor.cezanne-modem-prep /vendor/bin/init.cezanne.modem.sh
+    class core
+    user root
+    oneshot
+    disabled
+
+service vendor.cezanne-modemd /vendor/bin/cezanne-modemd
+    class main
+    user root
+    group root radio
+    disabled
+
+on post-fs-data
+    mkdir /data/vendor/modem 0700 root root
+    start vendor.cezanne-modem-prep
+
+on property:vendor.cezanne.modem.prepared=1
+    start vendor.cezanne-modemd
+
+# the MD powered off for lk on the next boot: a warm restart of an MD that
+# has been up for a while does not reach its first handshake again
+on shutdown
+    stop vendor.cezanne-modemd
+    write /sys/devices/platform/cezanne-ccci/boot 0

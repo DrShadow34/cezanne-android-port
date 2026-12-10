@@ -1,0 +1,10 @@
+<!-- HALs declare themselves through their own VINTF fragments -->
+<manifest version="1.0" type="device" target-level="202604">
+    <!-- the audio HAL APEX declares only default, r_submix and bluetooth; its
+         usb module (USB audio devices in host mode) needs this instance -->
+    <hal format="aidl">
+        <name>android.hardware.audio.core</name>
+        <version>4</version>
+        <fqname>IModule/usb</fqname>
+    </hal>
+</manifest>

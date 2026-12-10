@@ -1,0 +1,129 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 16:00:00 +0100
+Subject: [PATCH] audio: primary stream mixer routing with audio_route
+
+The primary streams open the right PCM, but nothing sets the codec /
+amplifier routes for the device a stream is connected to. With
+ro.vendor.audio.primary.mixer_paths set, StreamPrimary loads that file
+(audio_route format, libaudioroutev2 on tinyalsa v2) and, whenever a
+stream is connected to a device, resets the path of the device it was on
+and applies the path for the new one: "speaker", "earpiece",
+"headphones" (wired headset / headphones), "builtin-mic", "back-mic"
+(the camcorder source), "headset-mic".
+Output and input keep one path each; a disconnect keeps the path, so a
+stream that is only re-routed through "no device" causes no switching.
+
+---
+diff --git a/audio/aidl/default/Android.bp b/audio/aidl/default/Android.bp
+index f46c2ee..c494fce 100644
+--- a/audio/aidl/default/Android.bp
++++ b/audio/aidl/default/Android.bp
+@@ -14,6 +14,7 @@ cc_defaults {
+     shared_libs: [
+         "libalsautilsv2",
+         "libaudio_aidl_conversion_common_ndk",
++        "libaudioroutev2",
+         "libaudioaidlcommon",
+         "libaudioutils",
+         "libbase",
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index 1f2a234..6de36ca 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -21,6 +21,8 @@
+ #include <Log.h>
+ #include <android-base/parseint.h>
+ #include <android-base/properties.h>
++#include <android-base/thread_annotations.h>
++#include <audio_route/audio_route.h>
+ #include <audio_utils/clock.h>
+ #include <error/Result.h>
+ #include <error/expected_utils.h>
+@@ -37,9 +39,77 @@ using aidl::android::media::audio::common::AudioOffloadInfo;
+ using aidl::android::media::audio::common::MicrophoneInfo;
+ using android::base::GetBoolProperty;
+ using android::base::GetIntProperty;
++using android::base::GetProperty;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++namespace {
++
++// Mixer routing of the primary streams (ro.vendor.audio.primary.mixer_paths, an audio_route
++// file): one path per device type, one current path for output and one for input.
++class PrimaryRouting {
++  public:
++    static PrimaryRouting& get() {
++        static PrimaryRouting instance;
++        return instance;
++    }
++
++    void route(bool isInput, const std::vector<AudioDevice>& devices) {
++        if (devices.empty()) return;  // keep the path: no switching for a re-route
++        const char* next = pathForDevice(devices[0]);
++        if (next == nullptr) return;
++        std::lock_guard l(mLock);
++        if (!mInitTried) {
++            mInitTried = true;
++            const std::string paths = GetProperty("ro.vendor.audio.primary.mixer_paths", "");
++            if (!paths.empty()) {
++                mRoute = audio_route_init(GetIntProperty("ro.vendor.audio.primary.card", 0),
++                                          paths.c_str());
++                LOG_IF(ERROR, mRoute == nullptr) << __func__ << ": cannot load " << paths;
++            }
++        }
++        if (mRoute == nullptr) return;
++        std::string& current = mPath[isInput ? 1 : 0];
++        if (current == next) return;
++        if (!current.empty()) audio_route_reset_path(mRoute, current.c_str());
++        LOG_IF(ERROR, audio_route_apply_path(mRoute, next) != 0)
++                << __func__ << ": no mixer path " << next;
++        audio_route_update_mixer(mRoute);
++        LOG(INFO) << __func__ << ": " << (isInput ? "input" : "output") << " path " << current
++                  << " -> " << next;
++        current = next;
++    }
++
++  private:
++    static const char* pathForDevice(const AudioDevice& device) {
++        switch (device.type.type) {
++            case AudioDeviceType::OUT_SPEAKER:
++            case AudioDeviceType::OUT_SPEAKER_SAFE:
++                return "speaker";
++            case AudioDeviceType::OUT_SPEAKER_EARPIECE:
++                return "earpiece";
++            case AudioDeviceType::OUT_HEADSET:
++            case AudioDeviceType::OUT_HEADPHONE:
++                return "headphones";
++            case AudioDeviceType::IN_MICROPHONE:
++                return "builtin-mic";
++            case AudioDeviceType::IN_MICROPHONE_BACK:
++                return "back-mic";
++            case AudioDeviceType::IN_HEADSET:
++                return "headset-mic";
++            default:
++                return nullptr;
++        }
++    }
++
++    std::mutex mLock;
++    struct audio_route* mRoute GUARDED_BY(mLock) = nullptr;
++    bool mInitTried GUARDED_BY(mLock) = false;
++    std::string mPath[2] GUARDED_BY(mLock);  // output, input
++};
++
++}  // namespace
++
+ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+     : StreamAlsaMonoPipe(context, metadata, 3 /*readWriteRetries*/),
+       mIsAsynchronous(!!getContext().getAsyncCallback()),
+@@ -161,6 +230,9 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+         std::lock_guard l(mLock);
+         mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(mIsInput, devices);
+     }
++    if (!devices.empty() && !useStubStream(mIsInput, devices[0])) {
++        PrimaryRouting::get().route(mIsInput, devices);
++    }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+         if (streamDataProcessor != nullptr) {

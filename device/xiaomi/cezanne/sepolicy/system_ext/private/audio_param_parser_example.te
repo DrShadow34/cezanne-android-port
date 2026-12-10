@@ -1,0 +1,13 @@
+# android.hardware.audio.parameter_parser.example_service: out of init's
+# domain. Permissive like the vendor domains in stage 1; audioserver finds
+# and calls it (IHalAdapterVendorExtension).
+type audio_param_parser_example, domain, coredomain;
+type audio_param_parser_example_exec, exec_type, system_file_type, file_type;
+type audio_param_parser_example_service, service_manager_type;
+init_daemon_domain(audio_param_parser_example)
+binder_use(audio_param_parser_example)
+allow audio_param_parser_example audio_param_parser_example_service:service_manager { add find };
+allow audioserver audio_param_parser_example_service:service_manager find;
+binder_call(audioserver, audio_param_parser_example)
+binder_call(audio_param_parser_example, audioserver)
+get_prop(audio_param_parser_example, system_audio_config_prop)

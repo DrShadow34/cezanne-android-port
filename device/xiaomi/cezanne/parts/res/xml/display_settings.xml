@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+    <ListPreference
+        android:key="color_mode"
+        android:title="@string/color_mode_title"
+        android:entries="@array/color_mode_entries"
+        android:entryValues="@array/color_mode_values"
+        android:defaultValue="p3" />
+    <SwitchPreference
+        android:key="dc_dimming"
+        android:title="@string/dc_dimming_title"
+        android:summary="@string/dc_dimming_summary"
+        android:defaultValue="false" />
+</PreferenceScreen>

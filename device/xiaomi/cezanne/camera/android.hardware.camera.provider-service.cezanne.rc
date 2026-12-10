@@ -1,0 +1,7 @@
+service vendor.camera-provider-cezanne /vendor/bin/hw/android.hardware.camera.provider-service.cezanne
+    class hal
+    user cameraserver
+    group audio camera input drmrpc graphics system
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance

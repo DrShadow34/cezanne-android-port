@@ -1,0 +1,10 @@
+// Pop-up front camera daemon: the Arch port's cezanne-popupd for Android
+// (raises the camera while the front sensor streams, retracts otherwise).
+cc_binary {
+    name: "cezanne-popupd",
+    vendor: true,
+    srcs: ["cezanne-popupd.c"],
+    shared_libs: ["liblog"],
+    cflags: ["-Wall", "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unused-variable"],
+    init_rc: ["cezanne-popupd.rc"],
+}

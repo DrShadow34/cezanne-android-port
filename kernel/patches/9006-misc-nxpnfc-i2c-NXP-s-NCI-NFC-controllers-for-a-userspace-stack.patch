@@ -1,0 +1,350 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] misc: nxpnfc-i2c, NXP's NCI NFC controllers for a userspace stack
+
+Android's NFC stack is in userspace; NXP's HAL (hardware/nxp/nfc, for the
+SN100U here) reads and writes the NCI frames itself through /dev/nxp-nci
+and drives the chip's pins by ioctl, where the kernel's nxp-nci driver
+puts the chip under the kernel's NCI core.
+
+The same interface as NXP's out-of-tree driver (github.com/NXPNFCLinux/
+nxpnfc), with the DT properties of nxp,nxp-nci-i2c and irq-gpios, under
+the compatible "nxp,nxpnfc-chardev"; the ioctls are matched by number (NXP
+passes a long, the AOSP HAL a u32).
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urpN a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig	2026-11-16 19:33:33.607891151 +0100
++++ b/drivers/misc/Kconfig	2026-11-16 19:33:33.615016960 +0100
+@@ -597,4 +597,13 @@ config MTK_BTSCO
+ 	  gives them to userspace (/dev/btsco) for a Bluetooth HAL that passes
+ 	  them on as HCI SCO packets.
+ 
++config NXPNFC_I2C
++	tristate "NXP NCI NFC controller character device (I2C)"
++	depends on I2C && GPIOLIB
++	help
++	  NXP's NCI NFC controllers (PN5xx, SN1xx, PN7160) as /dev/nxp-nci for a
++	  userspace NCI stack: Android's NFC HAL of NXP (hardware/nxp/nfc)
++	  reads and writes the frames itself and drives the chip's pins by
++	  ioctl. The kernel's NCI driver for them is NFC_NXP_NCI.
++
+ endmenu
+diff -urpN a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile	2026-11-16 19:33:33.608781585 +0100
++++ b/drivers/misc/Makefile	2026-11-16 19:33:33.615016960 +0100
+@@ -72,3 +72,4 @@ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_MTK_BTSCO)		+= mtk-btsco.o
++obj-$(CONFIG_NXPNFC_I2C)		+= nxpnfc-i2c.o
+diff -urpN a/drivers/misc/nxpnfc-i2c.c b/drivers/misc/nxpnfc-i2c.c
+--- a/drivers/misc/nxpnfc-i2c.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/misc/nxpnfc-i2c.c	2026-11-16 19:50:12.468717559 +0100
+@@ -0,0 +1,306 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * NXP NCI NFC controllers on I2C (PN5xx, SN1xx, PN7160...) as a character
++ * device for a userspace NCI stack.
++ *
++ * The kernel's own driver for these chips (nxp-nci) puts them under its NCI
++ * core. Android's NFC stack is in userspace and NXP's HAL
++ * (hardware/nxp/nfc) wants the chip raw: /dev/nxp-nci with read() / write()
++ * of NCI (or firmware download) frames and ioctls for its pins. This is
++ * that interface, after NXP's out-of-tree driver (github.com/NXPNFCLinux/
++ * nxpnfc: nfc/i2c_drv.c, nfc/common.c) with the DT properties of
++ * nxp,nxp-nci-i2c: enable-gpios (VEN), firmware-gpios (download request),
++ * the interrupt, plus irq-gpios (the interrupt's line, read as a level).
++ *
++ * read() waits for the chip's interrupt line and reads as many bytes as
++ * asked (the HAL reads the header, then the rest); there is no poll(), as
++ * in NXP's driver: the HAL select()s and then blocks in read(). A close()
++ * of the descriptor from another thread ends a waiting read() with 0, also
++ * as NXP's (flush): the HAL empties the chip's output like that, a blocking
++ * read() and a timer that closes the descriptor under it.
++ */
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#define NXPNFC_MAX_FRAME	512
++#define NXPNFC_PIN_US		10000	/* after a pin change */
++#define NXPNFC_WRITE_TRIES	3	/* the chip wakes from standby on the first */
++
++/* ioctls by number: NXP's drivers take a long, the AOSP HAL passes a u32 */
++#define NXPNFC_MAGIC		0xe9
++#define NXPNFC_SET_PWR		0x01
++#define NXPNFC_ESE_SET_PWR	0x02
++#define NXPNFC_ESE_GET_PWR	0x03
++#define NXPNFC_READ_PENDING	0x04
++#define NXPNFC_GPIO_STATUS	0x05
++
++enum {	/* NXPNFC_SET_PWR (the HAL's NfccResetType) */
++	NXPNFC_POWER_OFF,
++	NXPNFC_POWER_ON,
++	NXPNFC_FW_DWNLD_WITH_VEN,	/* download request high, VEN toggled */
++	NXPNFC_ISO_RST,			/* eSE reset pin: none here */
++	NXPNFC_FW_DWNLD_HIGH,
++	NXPNFC_POWER_RESET,		/* VEN toggled */
++	NXPNFC_FW_GPIO_LOW,
++};
++
++struct nxpnfc {
++	struct i2c_client *client;
++	struct miscdevice misc;
++	struct gpio_desc *ven, *fw, *irq_gpio;
++	struct mutex lock;		/* pins */
++	struct mutex read_lock, write_lock;
++	wait_queue_head_t wait;
++	spinlock_t irq_lock;
++	bool irq_on;
++	bool reading, release_read;	/* a read() waits; a close() lets it go */
++	u8 rbuf[NXPNFC_MAX_FRAME], wbuf[NXPNFC_MAX_FRAME];
++};
++
++/* the interrupt stays off between a wake and the next read (level high) */
++static void nxpnfc_irq_set(struct nxpnfc *nfc, bool on)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&nfc->irq_lock, flags);
++	if (on && !nfc->irq_on)
++		enable_irq(nfc->client->irq);
++	else if (!on && nfc->irq_on)
++		disable_irq_nosync(nfc->client->irq);
++	nfc->irq_on = on;
++	spin_unlock_irqrestore(&nfc->irq_lock, flags);
++}
++
++static irqreturn_t nxpnfc_irq(int irq, void *data)
++{
++	struct nxpnfc *nfc = data;
++
++	nxpnfc_irq_set(nfc, false);
++	wake_up(&nfc->wait);
++	return IRQ_HANDLED;
++}
++
++static void nxpnfc_pin(struct gpio_desc *pin, int value)
++{
++	if (pin && gpiod_get_value_cansleep(pin) != value) {
++		gpiod_set_value_cansleep(pin, value);
++		usleep_range(NXPNFC_PIN_US, NXPNFC_PIN_US + 100);
++	}
++}
++
++static ssize_t nxpnfc_read(struct file *file, char __user *buf, size_t count,
++			   loff_t *pos)
++{
++	struct nxpnfc *nfc = container_of(file->private_data, struct nxpnfc, misc);
++	int ret;
++
++	if (count > sizeof(nfc->rbuf))
++		count = sizeof(nfc->rbuf);
++	guard(mutex)(&nfc->read_lock);
++	while (!gpiod_get_value_cansleep(nfc->irq_gpio)) {
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		WRITE_ONCE(nfc->reading, true);
++		nxpnfc_irq_set(nfc, true);
++		ret = wait_event_interruptible(nfc->wait, !READ_ONCE(nfc->irq_on) ||
++					       READ_ONCE(nfc->release_read));
++		nxpnfc_irq_set(nfc, false);
++		WRITE_ONCE(nfc->reading, false);
++		if (ret)
++			return ret;
++		if (READ_ONCE(nfc->release_read)) {
++			WRITE_ONCE(nfc->release_read, false);
++			return 0;
++		}
++		/* powered off under the reader: let it go */
++		if (!gpiod_get_value_cansleep(nfc->irq_gpio) &&
++		    !gpiod_get_value_cansleep(nfc->ven))
++			return -EIO;
++	}
++	ret = i2c_master_recv(nfc->client, nfc->rbuf, count);
++	if (ret <= 0)
++		return ret ? ret : -EIO;
++	return copy_to_user(buf, nfc->rbuf, ret) ? -EFAULT : ret;
++}
++
++static ssize_t nxpnfc_write(struct file *file, const char __user *buf,
++			    size_t count, loff_t *pos)
++{
++	struct nxpnfc *nfc = container_of(file->private_data, struct nxpnfc, misc);
++	int ret = -EIO, i;
++
++	if (count > sizeof(nfc->wbuf))
++		return -EINVAL;
++	guard(mutex)(&nfc->write_lock);
++	if (copy_from_user(nfc->wbuf, buf, count))
++		return -EFAULT;
++	for (i = 0; i < NXPNFC_WRITE_TRIES; i++) {
++		ret = i2c_master_send(nfc->client, nfc->wbuf, count);
++		if (ret == count)
++			return ret;
++		usleep_range(1000, 2000);
++	}
++	return ret < 0 ? ret : -EIO;
++}
++
++static int nxpnfc_power(struct nxpnfc *nfc, unsigned int mode)
++{
++	guard(mutex)(&nfc->lock);
++	switch (mode) {
++	case NXPNFC_POWER_OFF:
++		nxpnfc_irq_set(nfc, false);
++		nxpnfc_pin(nfc->fw, 0);
++		nxpnfc_pin(nfc->ven, 0);
++		wake_up(&nfc->wait);
++		break;
++	case NXPNFC_POWER_ON:
++		nxpnfc_pin(nfc->fw, 0);
++		nxpnfc_pin(nfc->ven, 1);
++		break;
++	case NXPNFC_FW_DWNLD_WITH_VEN:
++		nxpnfc_pin(nfc->fw, 1);
++		nxpnfc_pin(nfc->ven, 0);
++		nxpnfc_pin(nfc->ven, 1);
++		break;
++	case NXPNFC_FW_DWNLD_HIGH:
++		nxpnfc_pin(nfc->fw, 1);
++		break;
++	case NXPNFC_POWER_RESET:
++		nxpnfc_pin(nfc->ven, 0);
++		nxpnfc_pin(nfc->ven, 1);
++		break;
++	case NXPNFC_FW_GPIO_LOW:
++		nxpnfc_pin(nfc->fw, 0);
++		break;
++	case NXPNFC_ISO_RST:
++		break;
++	default:
++		return -ENOIOCTLCMD;
++	}
++	return 0;
++}
++
++static long nxpnfc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct nxpnfc *nfc = container_of(file->private_data, struct nxpnfc, misc);
++	u32 val;
++
++	if (_IOC_TYPE(cmd) != NXPNFC_MAGIC)
++		return -ENOTTY;
++	switch (_IOC_NR(cmd)) {
++	case NXPNFC_SET_PWR:
++		return nxpnfc_power(nfc, arg);
++	case NXPNFC_ESE_SET_PWR:
++		/* no secure element behind the chip here: nothing to power or reset */
++		return 0;
++	case NXPNFC_ESE_GET_PWR:
++		return 0;
++	case NXPNFC_READ_PENDING:
++		return 0;
++	case NXPNFC_GPIO_STATUS:
++		/* NXP's layout: bit 0 VEN, 1 download request, 2 interrupt */
++		val = !!gpiod_get_value_cansleep(nfc->ven) |
++		      (nfc->fw ? !!gpiod_get_value_cansleep(nfc->fw) << 1 : 0) |
++		      !!gpiod_get_value_cansleep(nfc->irq_gpio) << 2;
++		return put_user(val, (u32 __user *)arg);
++	}
++	return -ENOIOCTLCMD;
++}
++
++/* every close(): a read() waiting on this device returns (0) */
++static int nxpnfc_flush(struct file *file, fl_owner_t id)
++{
++	struct nxpnfc *nfc = container_of(file->private_data, struct nxpnfc, misc);
++
++	if (READ_ONCE(nfc->reading)) {
++		WRITE_ONCE(nfc->release_read, true);
++		wake_up(&nfc->wait);
++	}
++	return 0;
++}
++
++static const struct file_operations nxpnfc_fops = {
++	.owner = THIS_MODULE,
++	.flush = nxpnfc_flush,
++	.read = nxpnfc_read,
++	.write = nxpnfc_write,
++	.unlocked_ioctl = nxpnfc_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static int nxpnfc_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct nxpnfc *nfc;
++	int ret;
++
++	nfc = devm_kzalloc(dev, sizeof(*nfc), GFP_KERNEL);
++	if (!nfc)
++		return -ENOMEM;
++	nfc->client = client;
++	mutex_init(&nfc->lock);
++	mutex_init(&nfc->read_lock);
++	mutex_init(&nfc->write_lock);
++	spin_lock_init(&nfc->irq_lock);
++	init_waitqueue_head(&nfc->wait);
++
++	/* as it is: a chip that is on (boot loader, an earlier owner) stays on */
++	nfc->ven = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
++	if (IS_ERR(nfc->ven))
++		return dev_err_probe(dev, PTR_ERR(nfc->ven), "enable gpio\n");
++	gpiod_direction_output(nfc->ven, gpiod_get_value_cansleep(nfc->ven));
++	nfc->fw = devm_gpiod_get_optional(dev, "firmware", GPIOD_OUT_LOW);
++	if (IS_ERR(nfc->fw))
++		return dev_err_probe(dev, PTR_ERR(nfc->fw), "firmware gpio\n");
++	nfc->irq_gpio = devm_gpiod_get_optional(dev, "irq", GPIOD_IN);
++	if (IS_ERR(nfc->irq_gpio))
++		return dev_err_probe(dev, PTR_ERR(nfc->irq_gpio), "irq gpio\n");
++	if (!nfc->irq_gpio)
++		return dev_err_probe(dev, -EINVAL, "irq-gpios missing\n");
++
++	ret = devm_request_irq(dev, client->irq, nxpnfc_irq,
++			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "nxpnfc", nfc);
++	if (ret)
++		return ret;
++
++	nfc->misc.minor = MISC_DYNAMIC_MINOR;
++	nfc->misc.name = "nxp-nci";
++	nfc->misc.fops = &nxpnfc_fops;
++	nfc->misc.parent = dev;
++	i2c_set_clientdata(client, nfc);
++	return misc_register(&nfc->misc);
++}
++
++static void nxpnfc_remove(struct i2c_client *client)
++{
++	struct nxpnfc *nfc = i2c_get_clientdata(client);
++
++	misc_deregister(&nfc->misc);
++}
++
++static const struct of_device_id nxpnfc_of_match[] = {
++	{ .compatible = "nxp,nxpnfc-chardev" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, nxpnfc_of_match);
++
++static struct i2c_driver nxpnfc_driver = {
++	.driver = {
++		.name = "nxpnfc-chardev",
++		.of_match_table = nxpnfc_of_match,
++	},
++	.probe = nxpnfc_probe,
++	.remove = nxpnfc_remove,
++};
++module_i2c_driver(nxpnfc_driver);
++
++MODULE_DESCRIPTION("NXP NCI NFC controller character device (I2C)");
++MODULE_LICENSE("GPL");

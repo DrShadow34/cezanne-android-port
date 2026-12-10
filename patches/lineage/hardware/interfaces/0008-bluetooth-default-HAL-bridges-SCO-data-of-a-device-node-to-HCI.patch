@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 19:15:00 +0100
+Subject: [PATCH] bluetooth: default HAL bridges SCO data of a device node to HCI
+
+Some controllers do not pass SCO data over HCI (MediaTek's built-in
+CONNSYS Bluetooth: a block of its own, the kernel's /dev/btsco here),
+while the stack's HFP software datapath wants HCI SCO packets.
+
+With ro.vendor.bluetooth.sco_dev the HAL watches the events going up for
+a SCO link (Synchronous Connection Complete, Disconnection Complete). While
+one is up it reads the air packets from the device, cuts a transparent
+link's stream into the codec's 60-byte frames (H2 header in front) and
+gives each to the stack as an HCI SCO packet; the stack's SCO packets go
+to the device instead of the controller. A CVSD link (not transparent)
+carries the CVSD bit stream there, which nothing decodes yet.
+---
+diff --git a/bluetooth/aidl/default/BluetoothHci.cpp b/bluetooth/aidl/default/BluetoothHci.cpp
+index f644380..6a7dc4b 100644
+--- a/bluetooth/aidl/default/BluetoothHci.cpp
++++ b/bluetooth/aidl/default/BluetoothHci.cpp
+@@ -22,10 +22,15 @@
+ #include <fcntl.h>
+ #include <netdb.h>
+ #include <netinet/in.h>
++#include <errno.h>
+ #include <poll.h>
+ #include <string.h>
+ #include <sys/uio.h>
+ #include <termios.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <vector>
+ 
+ #include "log/log.h"
+ 
+@@ -192,13 +197,17 @@ void BluetoothHci::initialize(const std::shared_ptr<hal::IBluetoothHciCallbacks>
+             },
+             [this](const std::vector<uint8_t>& raw_acl) { mCb->aclDataReceived(raw_acl); },
+             [this](const std::vector<uint8_t>& raw_sco) { mCb->scoDataReceived(raw_sco); },
+-            [this](const std::vector<uint8_t>& raw_event) { mCb->hciEventReceived(raw_event); },
++            [this](const std::vector<uint8_t>& raw_event) {
++                scoEvent(raw_event);
++                mCb->hciEventReceived(raw_event);
++            },
+             [this](const std::vector<uint8_t>& raw_iso) { mCb->isoDataReceived(raw_iso); },
+             [this]() {
+                 ALOGI("HCI socket device disconnected");
+                 mFdWatcher.StopWatchingFileDescriptors();
+             });
+     mFdWatcher.WatchFdForNonBlockingReads(mFd, [this](int) { mH4->OnDataReady(); });
++    mScoDev = GetSystemProperty("ro.vendor.bluetooth.sco_dev").value_or("");
+ 
+     {
+         std::lock_guard<std::mutex> guard(mStateMutex);
+@@ -220,6 +229,7 @@ void BluetoothHci::close() {
+     }
+ 
+     mFdWatcher.StopWatchingFileDescriptors();
++    scoStop();
+ 
+     if (management_) {
+         management_->closeHci();
+@@ -248,9 +258,107 @@ void BluetoothHci::sendAclData(const std::vector<uint8_t>& packet) {
+ }
+ 
+ void BluetoothHci::sendScoData(const std::vector<uint8_t>& packet) {
++    // handle (2), length (1), data
++    int fd = mScoFd;
++    if (fd >= 0) {
++        if (packet.size() > 3 && write(fd, packet.data() + 3, packet.size() - 3) < 0) {
++            ALOGW("SCO data: %s", strerror(errno));
++        }
++        return;
++    }
+     return send(PacketType::SCO_DATA, packet);
+ }
+ 
++// Synchronous Connection Complete / Disconnection Complete, as they go up to the stack
++void BluetoothHci::scoEvent(const std::vector<uint8_t>& ev) {
++    if (mScoDev.empty() || ev.size() < 2) return;
++    if (ev[0] == 0x2c && ev.size() >= 19 && ev[2] == 0) {
++        scoStop();
++        scoStart(ev[3] | (ev[4] << 8), ev[18]);
++    } else if (ev[0] == 0x05 && ev.size() >= 5 && ev[2] == 0) {
++        bool ours;
++        {
++            std::lock_guard<std::mutex> guard(mScoMutex);
++            ours = mScoFd >= 0 && mScoHandle == (ev[3] | (ev[4] << 8));
++        }
++        if (ours) scoStop();
++    }
++}
++
++void BluetoothHci::scoStart(uint16_t handle, uint8_t airMode) {
++    std::lock_guard<std::mutex> guard(mScoMutex);
++    int fd = open(mScoDev.c_str(), O_RDWR | O_CLOEXEC);
++    if (fd < 0 || pipe2(mScoStopFd, O_CLOEXEC) < 0) {
++        ALOGE("%s: %s", mScoDev.c_str(), strerror(errno));
++        if (fd >= 0) ::close(fd);
++        return;
++    }
++    mScoHandle = handle;
++    mScoAirMode = airMode;
++    mScoFd = fd;
++    ALOGI("SCO link 0x%03x, air mode %d: data through %s", handle, airMode, mScoDev.c_str());
++    // 2 CVSD: the bit stream of the air, which the stack does not decode
++    if (airMode != 3) ALOGW("SCO air mode %d is not transparent: no audio", airMode);
++    mScoThread = std::thread([this] { scoLoop(); });
++}
++
++void BluetoothHci::scoStop() {
++    std::lock_guard<std::mutex> guard(mScoMutex);
++    if (mScoFd < 0) return;
++    if (write(mScoStopFd[1], "", 1) < 0) ALOGW("SCO stop: %s", strerror(errno));
++    mScoThread.join();
++    ::close(mScoFd.exchange(-1));
++    ::close(mScoStopFd[0]);
++    ::close(mScoStopFd[1]);
++    ALOGI("SCO link 0x%03x closed", mScoHandle);
++}
++
++// One block of air packets per controller interrupt (struct btsco_block of the kernel's
++// mtk-btsco: control, packet length, count, 2 pad bytes, 180 data bytes). The codec frames
++// of a transparent link (mSBC, LC3) are 60 bytes with the H2 header in front: HCI SCO
++// packets of one frame each, as a controller with SCO over HCI gives them.
++void BluetoothHci::scoLoop() {
++    constexpr size_t kFrame = 60;
++    std::vector<uint8_t> data;
++    bool synced = false;
++    auto h2 = [&data](size_t i) {
++        uint8_t b = data[i + 1];
++        return data[i] == 0x01 && (b == 0x08 || b == 0x38 || b == 0xc8 || b == 0xf8);
++    };
++    for (;;) {
++        struct pollfd fds[2] = {{.fd = mScoFd, .events = POLLIN, .revents = 0},
++                                {.fd = mScoStopFd[0], .events = POLLIN, .revents = 0}};
++        if (poll(fds, 2, -1) < 0 && errno != EINTR) break;
++        if (fds[1].revents) break;
++        if (!(fds[0].revents & POLLIN)) continue;
++        uint8_t blk[8 + 180];
++        if (read(mScoFd, blk, sizeof(blk)) != sizeof(blk)) continue;
++        if (mScoAirMode != 3) continue;
++        size_t n = std::min<size_t>(blk[4] * blk[5], 180);
++        data.insert(data.end(), blk + 8, blk + 8 + n);
++        // frame start: an H2 header here and one frame on
++        while (!synced && data.size() >= kFrame + 2) {
++            if (h2(0) && h2(kFrame)) {
++                synced = true;
++            } else {
++                data.erase(data.begin());
++            }
++        }
++        while (synced && data.size() >= kFrame) {
++            if (data.size() >= kFrame + 2 && !h2(0)) {
++                synced = false;
++                break;
++            }
++            std::vector<uint8_t> packet = {static_cast<uint8_t>(mScoHandle & 0xff),
++                                           static_cast<uint8_t>((mScoHandle >> 8) & 0x0f),
++                                           static_cast<uint8_t>(kFrame)};
++            packet.insert(packet.end(), data.begin(), data.begin() + kFrame);
++            data.erase(data.begin(), data.begin() + kFrame);
++            mCb->scoDataReceived(packet);
++        }
++    }
++}
++
+ void BluetoothHci::sendIsoData(const std::vector<uint8_t>& packet) {
+     return send(PacketType::ISO_DATA, packet);
+ }
+diff --git a/bluetooth/aidl/default/BluetoothHci.h b/bluetooth/aidl/default/BluetoothHci.h
+index 3ededb9..5fe3077 100644
+--- a/bluetooth/aidl/default/BluetoothHci.h
++++ b/bluetooth/aidl/default/BluetoothHci.h
+@@ -18,8 +18,10 @@
+ 
+ #include <hal/ffi.h>
+ 
++#include <atomic>
+ #include <future>
+ #include <string>
++#include <thread>
+ 
+ #include "async_fd_watcher.h"
+ #include "h4_protocol.h"
+@@ -68,6 +70,21 @@ class BluetoothHci : public hal::IBluetoothHci {
+     // Send a reset command and discard all packets until a reset is received.
+     void reset();
+ 
++    // SCO data of controllers that do not pass it over HCI (MediaTek CONNSYS: the kernel's
++    // /dev/btsco, ro.vendor.bluetooth.sco_dev): while a SCO link is up its air packets are
++    // read there and given to the stack as HCI SCO packets, and the stack's go there.
++    void scoEvent(const std::vector<uint8_t>& event);
++    void scoStart(uint16_t handle, uint8_t airMode);
++    void scoStop();
++    void scoLoop();
++    std::string mScoDev;
++    std::mutex mScoMutex;
++    std::thread mScoThread;
++    std::atomic<int> mScoFd{-1};
++    int mScoStopFd[2]{-1, -1};
++    uint16_t mScoHandle{0};
++    uint8_t mScoAirMode{0};
++
+     // Don't close twice or open before close is complete
+     std::mutex mStateMutex;
+     enum class HalState {

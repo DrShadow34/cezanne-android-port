@@ -1,0 +1,722 @@
+gpu debayer: local tone mapping, and a second pass for noise and sharpness
+
+The picture was demosaiced, colour-corrected and sent through one tone
+curve: noisy at 100 %, unsharpened, and shadows beside a bright window as
+dark as the curve left them.
+
+Local tone mapping, in the unpacked shader: after a frame's last pass a
+1/64 map of its luma (before this stage; the shader leaves it in alpha)
+is made, and the next frame's vertex shader reads it at the vertices of
+a mesh (a cell every 128 pixels): how much darker or brighter the
+surroundings are than the whole picture. The fragments scale the pixel
+as its luma goes towards its square root or its square by that. 3 ms for
+16 MP on the Mali G77; compiled out (LTM) above 1080p at 60 frames a
+second and in the faster modes, where the GPU's time is the frame's.
+
+The second pass: the first one's picture in a texture, each output pixel
+from 9 reads of it. Luma: the mean with the neighbours within a
+threshold, wider in the shadows; a pixel like none of its eight is an
+outlier and takes their mean. Chroma: the same with a wider threshold,
+the pixel's own counting little. Sharpening: the difference to the
+neighbourhood's mean beyond the noise threshold, added back. 4K: 17.7
+ms with both passes (8.4 without); flat-area luma noise 3.8 -> 2.5,
+chroma noise 12.2 -> 5.1 (of 255, indoor light). Run up to 4K's 4:3
+frame at 30 frames a second and 1080p (as the HAL asks for it with
+stabilisation: 2310x1300) at 60, and for any frame whose
+request asks for draft::NoiseReductionMode HighQuality (a still: the
+16 MP viewfinder itself has no time for it).
+
+The simple IPA's Adjust gives the strengths (tuning file "enhance":
+localTone, lumaNr, lumaNrPerStop, chromaNr, chromaNrPerStop, sharpen),
+the thresholds growing with the analogue gain. Targets are cleared
+before they are drawn over: otherwise the GPU first loads their old
+content (17 ms for 16 MP). LIBCAMERA_DEBAYER_ENHANCE=0 / 1: neither /
+no second pass.
+---
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 00f5f8b8..33bd51db 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -37,6 +37,18 @@ struct DebayerParams {
+ 	bool distortion = false;
+ 	std::array<float, 4> distortionK = {};
+ 	std::array<float, 2> distortionCentre = {};
++	/*
++	 * Local tone mapping (in the debayer's own pass) and its second
++	 * pass, see DebayerEGL: noise reduction thresholds for luma and
++	 * chroma (differences up to them count as noise; of the
++	 * tone-mapped 0..1 values) and the sharpening amount. highQuality:
++	 * the second pass whatever it costs (a frame that becomes a still).
++	 */
++	float localTone = 0.0f;
++	float nrLuma = 0.0f;
++	float nrChroma = 0.0f;
++	float sharpen = 0.0f;
++	bool highQuality = false;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+index 4faa649c..e8472095 100644
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -29,6 +29,18 @@ int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ 	defaultGamma_ = tuningData["gamma"].get<float>(kDefaultGamma);
+ 	defaultContrast_ = tuningData["contrast"].get<float>(kDefaultContrast);
+ 
++	const ValueNode &enhance = tuningData["enhance"];
++	localTone_ = enhance["localTone"].get<float>(localTone_);
++	nrLuma_[0] = enhance["lumaNr"].get<float>(nrLuma_[0]);
++	nrLuma_[1] = enhance["lumaNrPerStop"].get<float>(nrLuma_[1]);
++	nrChroma_[0] = enhance["chromaNr"].get<float>(nrChroma_[0]);
++	nrChroma_[1] = enhance["chromaNrPerStop"].get<float>(nrChroma_[1]);
++	sharpen_ = enhance["sharpen"].get<float>(sharpen_);
++
++	/* HighQuality: the debayer's second pass for that frame whatever the mode */
++	context.ctrlMap[&controls::draft::NoiseReductionMode] =
++		ControlInfo(controls::draft::NoiseReductionModeValues);
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, defaultGamma_);
+ 	context.ctrlMap[&controls::Contrast] =
+@@ -53,9 +65,13 @@ int Adjust::configure(IPAContext &context,
+ 
+ void Adjust::queueRequest(typename Module::Context &context,
+ 			  [[maybe_unused]] const uint32_t frame,
+-			  [[maybe_unused]] typename Module::FrameContext &frameContext,
++			  typename Module::FrameContext &frameContext,
+ 			  const ControlList &controls)
+ {
++	const auto &nr = controls.get(controls::draft::NoiseReductionMode);
++	frameContext.highQuality = nr.has_value() &&
++				   nr.value() == controls::draft::NoiseReductionModeHighQuality;
++
+ 	const auto &gamma = controls.get(controls::Gamma);
+ 	if (gamma.has_value()) {
+ 		context.activeState.knobs.gamma = gamma.value();
+@@ -114,6 +130,17 @@ void Adjust::prepare(IPAContext &context,
+ 	params->gamma = 1.0 / context.activeState.knobs.gamma;
+ 	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
++
++	/*
++	 * Noise grows with the gain: wider thresholds, and less sharpening
++	 * of what is left (a tenth less a stop, down to half).
++	 */
++	const float stops = std::log2(std::max(1.0, context.activeState.agc.again));
++	params->localTone = localTone_;
++	params->nrLuma = nrLuma_[0] + nrLuma_[1] * stops;
++	params->nrChroma = nrChroma_[0] + nrChroma_[1] * stops;
++	params->sharpen = sharpen_ * std::max(0.5f, 1.0f - 0.1f * stops);
++	params->highQuality = frameContext.highQuality;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+index ad2a2d97..c0989cd3 100644
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -47,6 +47,15 @@ private:
+ 	/* the sensor's default gamma and contrast, from the tuning file */
+ 	float defaultGamma_ = kDefaultGamma;
+ 	float defaultContrast_ = 1.0f;
++	/*
++	 * "enhance" of the tuning file: local tone mapping, noise reduction
++	 * thresholds at gain 1 and what a doubling of the gain adds,
++	 * sharpening
++	 */
++	float localTone_ = 0.2f;
++	float nrLuma_[2] = { 0.016f, 0.008f };
++	float nrChroma_[2] = { 0.040f, 0.015f };
++	float sharpen_ = 0.7f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 467824c6..d56d97ad 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -85,6 +85,8 @@ struct IPAFrameContext : public FrameContext {
+ 	float gamma;
+ 	std::optional<float> contrast;
+ 	std::optional<float> saturation;
++	/* the request asked for high-quality noise reduction */
++	bool highQuality = false;
+ };
+ 
+ struct IPAContext {
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index 20729a0e..e7f57a91 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -40,6 +40,10 @@ uniform vec3            blacklevel;
+ /** contrast and gamma as a table over sqrt(value): see DebayerEGL */
+ uniform sampler2D       tone_tex;
+ uniform vec2            tone_scale;
++#ifdef LTM
++/** local tone mapping: the two weights from the vertex shader */
++VARYING vec2            ltm_ab;
++#endif
+ uniform vec2            tex_step;
+ uniform vec2            tex_size;
+ uniform vec2            tex_bayer_first_red;
+@@ -345,9 +349,22 @@ void main(void) {
+                texture2D(tone_tex, vec2(t.g, 0.5)).r,
+                texture2D(tone_tex, vec2(t.b, 0.5)).r);
+ 
++    /*
++     * Local tone mapping: the pixel scaled as its luma goes towards its
++     * square root where the surroundings (the brightness map) are darker
++     * than the whole picture, towards its square where they are brighter:
++     * shadows beside a window come up, the sky comes down, a picture dark
++     * as a whole stays dark. (pow() here cost a fifth of the pass.)
++     * Alpha carries the luma from before, for the next frame's map.
++     */
++    float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
++#ifdef LTM
++    rgb *= min(1.0 + ltm_ab.x * (inversesqrt(max(luma, 0.01)) - 1.0) + ltm_ab.y * (luma - 1.0), 3.0);
++#endif
++
+ #if defined (SWAP_BLUE)
+-    gl_FragColor = vec4(rgb.bgr, 1.0);
++    gl_FragColor = vec4(rgb.bgr, luma);
+ #else
+-    gl_FragColor = vec4(rgb, 1.0);
++    gl_FragColor = vec4(rgb, luma);
+ #endif
+ }
+diff --git a/src/libcamera/shaders/bayer_unpacked.vert b/src/libcamera/shaders/bayer_unpacked.vert
+index f38d1a35..6e0c86f0 100644
+--- a/src/libcamera/shaders/bayer_unpacked.vert
++++ b/src/libcamera/shaders/bayer_unpacked.vert
+@@ -49,6 +49,25 @@ VARYING vec4            yCoord;
+ 
+ uniform float stride_factor;
+ 
++/**
++ * Local tone mapping: the brightness map of the frame before (see DebayerEGL),
++ * read at the vertices of a mesh as fine as the map: .x strength, .yz
++ * viewport / output size. To the fragments: how much of the way towards its
++ * square root (darker surroundings than the picture's mean) or its square
++ * (brighter ones) the luma goes. Not compiled in (LTM) for the modes whose
++ * frames leave the GPU no time.
++ */
++#ifdef LTM
++uniform sampler2D ltm_tex;
++uniform vec3 ltm_v;
++VARYING vec2 ltm_ab;
++#endif
++#if __VERSION__ >= 300
++#define TEXLOD textureLod
++#else
++#define TEXLOD texture2DLod
++#endif
++
+ void main(void) {
+     center.xy = vec2(textureIn.x * stride_factor, textureIn.y);
+     center.zw = textureIn * tex_size + tex_bayer_first_red;
+@@ -59,4 +78,13 @@ void main(void) {
+                               -tex_step.y, tex_step.y, 2.0 * tex_step.y);
+ 
+     gl_Position = proj_matrix * vertexIn;
++#ifdef LTM
++    float m = 0.0;
++    for (int j = 0; j < 4; j++)
++        for (int i = 0; i < 4; i++)
++            m += TEXLOD(ltm_tex, (vec2(float(i), float(j)) + 0.5) * 0.25, 0.0).r;
++    vec2 o = (gl_Position.xy * 0.5 + 0.5) * ltm_v.yz;
++    float t = clamp((TEXLOD(ltm_tex, o, 0.0).r - m / 16.0) * 4.0 * ltm_v.x, -1.0, 1.0);
++    ltm_ab = vec2(min(max(-t, 0.0), 0.6), 0.5 * max(t, 0.0));
++#endif
+ }
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 81234645..de6240b1 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -143,6 +143,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	lscTextureUniform_ = glGetUniformLocation(programId_, "lsc_tex");
+ 	toneTextureUniform_ = glGetUniformLocation(programId_, "tone_tex");
+ 	toneScaleUniform_ = glGetUniformLocation(programId_, "tone_scale");
++	ltmTextureUniform_ = glGetUniformLocation(programId_, "ltm_tex");
++	ltmVertexUniform_ = glGetUniformLocation(programId_, "ltm_v");
+ 	lscSizeUniform_ = glGetUniformLocation(programId_, "lsc_size");
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+@@ -281,6 +283,22 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 		LOG(Debayer, Info) << "16-bit texture, gathered reads";
+ 	}
+ 
++	/*
++	 * Local tone mapping in the unpacked shader, unless the frames leave
++	 * the GPU no time for it: the statistics' divisor is the frame rate
++	 * over 30, and above 1080p (with its margin for the stabilisation:
++	 * 2310x1300) at 60 a second, or faster, every part of a millisecond
++	 * is taken. LIBCAMERA_DEBAYER_ENHANCE=0: never.
++	 */
++	{
++		const char *enhance = utils::secure_getenv("LIBCAMERA_DEBAYER_ENHANCE");
++		const unsigned int divisor = stats_->frameDivisor();
++		const unsigned int pixels = outputSize_.width * outputSize_.height;
++		if (!(enhance && enhance[0] == '0') &&
++		    (divisor <= 1 || (divisor == 2 && pixels <= 3100000u)))
++			egl_.pushEnv(shaderEnv, "#define LTM");
++	}
++
+ 	if (egl_.compileVertexShader(vertexShaderId_, vertexShaderData,
+ 				     shaderEnv)) {
+ 		LOG(Debayer, Error) << "Compile vertex shader fail";
+@@ -480,15 +498,53 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 		tcoordinates[i][1] = y;
+ 	}
+ 
++	/*
++	 * The quad as a mesh with a cell for each 128 pixels: the vertex
++	 * shader works the local tone mapping out at its vertices (a finer
++	 * mesh costs the GPU more than it shows: 1.5 ms at 64 pixels).
++	 */
++	const unsigned int cells[2] = { ltmTextureUniform_ >= 0 ? std::max(1u, (width_ + 127) / 128) : 1u,
++					ltmTextureUniform_ >= 0 ? std::max(1u, (height_ + 127) / 128) : 1u };
++	if (cells[0] != meshCells_[0] || cells[1] != meshCells_[1]) {
++		meshCells_[0] = cells[0];
++		meshCells_[1] = cells[1];
++		meshV_.clear();
++		meshT_.clear();
++		auto vertex = [&](unsigned int i, unsigned int j) {
++			const float u = static_cast<float>(i) / cells[0];
++			const float v = static_cast<float>(j) / cells[1];
++			meshV_.push_back(-1.0f + 2.0f * u);
++			meshV_.push_back(-1.0f + 2.0f * v);
++			/* the corners in vcoordinates' order: (0,0) (0,1) (1,1) (1,0) */
++			for (unsigned int k = 0; k < 2; k++)
++				meshT_.push_back((1 - u) * (1 - v) * tcoordinates[0][k] +
++						 (1 - u) * v * tcoordinates[1][k] +
++						 u * v * tcoordinates[2][k] +
++						 u * (1 - v) * tcoordinates[3][k]);
++		};
++		meshI_.clear();
++		for (unsigned int j = 0; j <= cells[1]; j++)
++			for (unsigned int i = 0; i <= cells[0]; i++)
++				vertex(i, j);
++		/* each vertex once: the vertex shader reads the map 17 times */
++		const unsigned int row = cells[0] + 1;
++		for (unsigned int j = 0; j < cells[1]; j++)
++			for (unsigned int i = 0; i < cells[0]; i++) {
++				const unsigned int v = j * row + i;
++				for (unsigned int k : { v, v + row, v + row + 1, v, v + row + 1, v + 1 })
++					meshI_.push_back(static_cast<GLushort>(k));
++			}
++	}
++
+ 	/* vertexIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeVertex_);
+ 	glVertexAttribPointer(attributeVertex_, 2, GL_FLOAT, GL_TRUE,
+-			      2 * sizeof(GLfloat), vcoordinates);
++			      2 * sizeof(GLfloat), meshV_.data());
+ 
+ 	/* textureIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeTexture_);
+ 	glVertexAttribPointer(attributeTexture_, 2, GL_FLOAT, GL_TRUE,
+-			      2 * sizeof(GLfloat), tcoordinates);
++			      2 * sizeof(GLfloat), meshT_.data());
+ 
+ 	/*
+ 	 * Set the sampler2D to the respective texture unit for each texutre
+@@ -647,6 +703,15 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 		}
+ 		glUniform1i(toneTextureUniform_, 4);
+ 		glUniform2f(toneScaleUniform_, (kToneSize - 1.0f) / kToneSize, 0.5f / kToneSize);
++
++		/* local tone mapping from the brightness map of the frame before */
++		glActiveTexture(GL_TEXTURE6);
++		glBindTexture(GL_TEXTURE_2D, maskTexture_);
++		glUniform1i(ltmTextureUniform_, 6);
++		const bool transposed = !!(transform_ & Transform::Transpose);
++		glUniform3f(ltmVertexUniform_, maskFbo_ ? params.localTone : 0.0f,
++			    static_cast<float>(transposed ? height_ : width_) / outputSize_.width,
++			    static_cast<float>(transposed ? width_ : height_) / outputSize_.height);
+ 		glActiveTexture(GL_TEXTURE0);
+ 	}
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+@@ -736,6 +801,294 @@ eGLImage *DebayerEGL::getCachedOutputFrameBuffer(FrameBuffer *output)
+ 	return eglImageOut;
+ }
+ 
++/*
++ * Local tone mapping and the second pass.
++ *
++ * The first pass (the unpacked shader) writes the luma it had before its
++ * local tone mapping into alpha. After a frame's last pass a 1/64 map of
++ * that luma is made (16 reads spread over each texel's 64x64 pixels); the
++ * next frame's first pass reads it, and its mean in the vertex shader. A
++ * map one frame old costs no pass over the picture, so this runs in every
++ * mode.
++ *
++ * The second pass, where the GPU has the time (see secondPassWanted()) or a
++ * request asks for it (a still): the first pass' picture goes into a
++ * texture instead of the output buffer and every output pixel is put
++ * together from 9 reads of it:
++ *
++ * - luma noise: the mean with those of the four neighbours and of the four
++ *   diagonal reads (see chroma) whose luma is
++ *   within the threshold (weights falling to zero at it), the threshold
++ *   wider in the shadows, where the tone curve has stretched the noise
++ * - chroma noise: the same over the neighbours and four reads between the
++ *   diagonals (each the mean of 2x2 pixels), the pixel's own chroma
++ *   counting little: colour speckles go, edges in luma keep their colour
++ * - sharpening: the difference between the cleaned luma and the mean of
++ *   the diagonal reads, less a core of the noise threshold, added
++ *   back times the amount, held within the neighbourhood's range
++ *
++ * Targets are cleared before they are drawn over: without it the GPU
++ * loads the old content into its tiles first (17 ms for 16 MP).
++ */
++namespace {
++
++const char *const kPlainVertex = R"(#version 300 es
++out highp vec2 uv;
++void main()
++{
++	vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
++	uv = p;
++	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
++}
++)";
++
++const char *const kMaskFragment = R"(
++precision mediump float;
++uniform sampler2D src;
++uniform highp vec2 step;
++in highp vec2 uv;
++out vec4 color;
++void main()
++{
++	float s = 0.0;
++	for (int j = 0; j < 4; j++)
++		for (int i = 0; i < 4; i++)
++			s += texture(src, uv + (vec2(float(i), float(j)) - 1.5) * step).a;
++	color = vec4(s / 16.0);
++}
++)";
++
++const char *const kEnhanceFragment = R"(
++precision mediump float;
++uniform sampler2D src;
++uniform highp vec2 px;	/* a pixel of the picture */
++uniform vec3 strength;	/* luma threshold, chroma threshold, sharpening */
++in highp vec2 uv;
++out vec4 color;
++
++float weight(float d, float t)
++{
++	d /= t;
++	return max(0.0, 1.0 - d * d);
++}
++
++#define NEAR(o) { \
++	vec3 v = texture(src, uv + o).rgb; \
++	float yn = dot(v, W); \
++	float w = weight(yn - y, tl); \
++	ysum += w * yn; \
++	ywsum += w; \
++	lo = min(lo, yn); \
++	hi = max(hi, yn); \
++	w = weight(yn - y, tc); \
++	csum += w * (v - yn); \
++	cwsum += w; }
++#define FAR(o) { \
++	vec3 v = texture(src, uv + o).rgb; \
++	float yd = dot(v, W); \
++	blur += yd; \
++	float w = weight(yd - y, tl); \
++	ysum += w * yd; \
++	ywsum += w; \
++	w = 2.0 * weight(yd - y, tc); \
++	csum += w * (v - yd); \
++	cwsum += w; }
++
++void main()
++{
++	vec4 c4 = texture(src, uv);
++	vec3 c = c4.rgb;
++	float y = dot(c, W);
++
++	float shadow = 1.6 - y;
++	float tl = max(strength.x * shadow, 0.0005);
++	float tc = max(strength.y * shadow, 0.0005);
++
++	float ysum = y, ywsum = 1.0, lo = y, hi = y, blur = 0.0;
++	vec3 csum = (c - y) * 0.5;
++	float cwsum = 0.5;
++	NEAR(vec2(px.x, 0.0))
++	NEAR(vec2(-px.x, 0.0))
++	NEAR(vec2(0.0, px.y))
++	NEAR(vec2(0.0, -px.y))
++	FAR(vec2(1.5, 1.5) * px)
++	FAR(vec2(-1.5, 1.5) * px)
++	FAR(vec2(1.5, -1.5) * px)
++	FAR(vec2(-1.5, -1.5) * px)
++
++	/* a pixel like none of its eight: an outlier, not a detail; the others' mean */
++	float ynr = mix(blur * 0.25, ysum / ywsum, clamp((ywsum - 1.0) * 2.0, 0.0, 1.0));
++	vec3 chroma = csum / cwsum;
++
++	float detail = ynr - blur * 0.25;
++	detail = sign(detail) * max(abs(detail) - tl, 0.0);
++	float ys = clamp(ynr + strength.z * detail, lo - 0.04, hi + 0.04);
++
++	color = vec4(clamp(ys + chroma, 0.0, 1.0), c4.a);
++}
++)";
++
++GLuint enhanceProgram(const char *vertex, const std::string &fragment)
++{
++	GLuint ids[2];
++	const char *sources[2] = { vertex, fragment.c_str() };
++	const GLenum types[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
++	GLuint program = glCreateProgram();
++	GLint ok = 0;
++
++	for (unsigned int i = 0; i < 2; i++) {
++		ids[i] = glCreateShader(types[i]);
++		glShaderSource(ids[i], 1, &sources[i], nullptr);
++		glCompileShader(ids[i]);
++		glGetShaderiv(ids[i], GL_COMPILE_STATUS, &ok);
++		if (!ok) {
++			char log[512] = "";
++			glGetShaderInfoLog(ids[i], sizeof(log), nullptr, log);
++			LOG(Debayer, Error) << "second pass, shader " << i << ": " << log;
++		}
++		glAttachShader(program, ids[i]);
++	}
++	glLinkProgram(program);
++	glGetProgramiv(program, GL_LINK_STATUS, &ok);
++	for (GLuint id : ids)
++		glDeleteShader(id);
++	if (!ok) {
++		glDeleteProgram(program);
++		return 0;
++	}
++	return program;
++}
++
++GLuint enhanceTarget(GLuint *texture, const Size &size)
++{
++	GLuint fbo;
++
++	glGenTextures(1, texture);
++	glBindTexture(GL_TEXTURE_2D, *texture);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size.width, size.height, 0, GL_RGBA,
++		     GL_UNSIGNED_BYTE, nullptr);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	glGenFramebuffers(1, &fbo);
++	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *texture, 0);
++	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++		glDeleteFramebuffers(1, &fbo);
++		fbo = 0;
++	}
++	return fbo;
++}
++
++} /* namespace */
++
++int DebayerEGL::initEnhance()
++{
++	const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
++	int major = 0;
++
++	/* LIBCAMERA_DEBAYER_ENHANCE=0: neither, for comparing; =1: no second pass */
++	const char *env = utils::secure_getenv("LIBCAMERA_DEBAYER_ENHANCE");
++	if (env && env[0] == '0')
++		return -ENOTSUP;
++	if (!version || sscanf(version, "OpenGL ES %d", &major) != 1 || major < 3)
++		return -ENOTSUP;
++
++	/* the first pass writes blue first for the BGR output formats */
++	const bool swap = outputPixelFormat_ == formats::ABGR8888 ||
++			  outputPixelFormat_ == formats::XBGR8888;
++	const std::string head = std::string("#version 300 es\n#define W ") +
++				 (swap ? "vec3(0.114, 0.587, 0.299)" : "vec3(0.299, 0.587, 0.114)") + "\n";
++
++	/* the map, where the first pass' shader was compiled with the tone mapping */
++	if (ltmTextureUniform_ >= 0) {
++		maskProgram_ = enhanceProgram(kPlainVertex, head + kMaskFragment);
++		if (!maskProgram_)
++			return -ENODEV;
++		maskSize_ = Size(std::max(8u, outputSize_.width / 64),
++				 std::max(8u, outputSize_.height / 64));
++		glActiveTexture(GL_TEXTURE6);
++		maskFbo_ = enhanceTarget(&maskTexture_, maskSize_);
++		if (!maskFbo_)
++			return -ENODEV;
++		/* the first frame has no frame before it: an even map, no change */
++		glClearColor(0.5f, 0.5f, 0.5f, 0.5f);
++		glClear(GL_COLOR_BUFFER_BIT);
++		glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++	}
++
++	if (!env || env[0] != '1') {
++		enhanceProgram_ = enhanceProgram(kPlainVertex, head + kEnhanceFragment);
++		glActiveTexture(GL_TEXTURE5);
++		if (enhanceProgram_)
++			midFbo_ = enhanceTarget(&midTexture_, outputSize_);
++		secondPassOk_ = enhanceProgram_ && midFbo_;
++	}
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	glActiveTexture(GL_TEXTURE0);
++	glUseProgram(programId_);
++
++	LOG(Debayer, Info) << (maskFbo_ ? "local tone mapping, " : "")
++			   << (secondPassOk_ ? "second pass" : "no second pass");
++	return 0;
++}
++
++bool DebayerEGL::secondPassWanted(const DebayerParams &params) const
++{
++	if (!secondPassOk_ || (params.nrLuma <= 0.0f && params.nrChroma <= 0.0f &&
++			       params.sharpen <= 0.0f))
++		return false;
++	if (params.highQuality)
++		return true;
++
++	/*
++	 * The statistics' divisor is the frame rate over 30. A second of GPU
++	 * holds about 30 passes of this kind over 16 MP together with the
++	 * first: up to 4K's 4:3 frame at 30 a second, 1080p with its margin
++	 * for the stabilisation (2310x1300) at 60.
++	 */
++	const unsigned int divisor = stats_->frameDivisor();
++	const unsigned int pixels = outputSize_.width * outputSize_.height;
++	return (divisor <= 1 && pixels <= 11500000u) || (divisor == 2 && pixels <= 3100000u);
++}
++
++bool DebayerEGL::secondPass(eGLImage &out, const DebayerParams &params)
++{
++	if (egl_.attachTextureToFBO(out))
++		return false;
++	glViewport(0, 0, outputSize_.width, outputSize_.height);
++	glClear(GL_COLOR_BUFFER_BIT);
++	glUseProgram(enhanceProgram_);
++	glActiveTexture(GL_TEXTURE5);
++	glBindTexture(GL_TEXTURE_2D, midTexture_);
++	glUniform1i(glGetUniformLocation(enhanceProgram_, "src"), 5);
++	glUniform2f(glGetUniformLocation(enhanceProgram_, "px"),
++		    1.0f / outputSize_.width, 1.0f / outputSize_.height);
++	glUniform3f(glGetUniformLocation(enhanceProgram_, "strength"),
++		    params.nrLuma, params.nrChroma, params.sharpen);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++	glActiveTexture(GL_TEXTURE0);
++
++	return glGetError() == GL_NO_ERROR;
++}
++
++void DebayerEGL::brightnessMap(eGLImage &out)
++{
++	glBindFramebuffer(GL_FRAMEBUFFER, maskFbo_);
++	glViewport(0, 0, maskSize_.width, maskSize_.height);
++	glClear(GL_COLOR_BUFFER_BIT);
++	glUseProgram(maskProgram_);
++	glActiveTexture(GL_TEXTURE5);
++	glBindTexture(GL_TEXTURE_2D, out.texture_);
++	glUniform1i(glGetUniformLocation(maskProgram_, "src"), 5);
++	glUniform2f(glGetUniformLocation(maskProgram_, "step"),
++		    0.25f / maskSize_.width, 0.25f / maskSize_.height);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++	glBindTexture(GL_TEXTURE_2D, midTexture_);
++	glActiveTexture(GL_TEXTURE0);
++}
++
+ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	eGLImage *eglImageIn;
+@@ -751,7 +1104,13 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
++	const bool second = secondPassWanted(params);
++
++	glUseProgram(programId_);
++	if (second)
++		glBindFramebuffer(GL_FRAMEBUFFER, midFbo_);
++	else
++		egl_.attachTextureToFBO(*eglImageOut);
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+ 	/* the native output size: the input size, transposed with the image */
+@@ -760,7 +1119,17 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	else
+ 		glViewport(0, 0, width_, height_);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+-	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++	glDrawElements(GL_TRIANGLES, meshI_.size(), GL_UNSIGNED_SHORT, meshI_.data());
++
++	if (second && params.highQuality && !secondPassWanted(DebayerParams{ .nrLuma = 1.0f }))
++		LOG(Debayer, Info) << "second pass for a frame that asked for it";
++	if (second && !secondPass(*eglImageOut, params)) {
++		LOG(Debayer, Error) << "the second pass failed: off";
++		secondPassOk_ = false;
++		return -ENODEV;
++	}
++	if (maskFbo_)
++		brightnessMap(*eglImageOut);
+ 
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+@@ -883,6 +1252,9 @@ int DebayerEGL::start()
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
++	if (initEnhance())
++		LOG(Debayer, Info) << "no local tone mapping, no second pass";
++
+ 	return 0;
+ }
+ 
+@@ -905,6 +1277,10 @@ void DebayerEGL::stop()
+ 	lscTexture_ = 0;
+ 	lscTexels_.clear();
+ 	toneTexture_ = 0;
++	secondPassOk_ = false;
++	enhanceProgram_ = maskProgram_ = 0;
++	midTexture_ = midFbo_ = maskTexture_ = maskFbo_ = 0;
++	maskSize_ = Size();
+ 	egl_.destroyContext();
+ }
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d67d2ce2..83696a45 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -114,6 +114,28 @@ private:
+ 	GLuint toneTexture_ = 0;
+ 	float toneGamma_ = -1.0f;
+ 	float toneContrastExp_ = -1.0f;
++	/*
++	 * Local tone mapping and the second pass (noise reduction,
++	 * sharpening): a small map of each frame's brightness for the next
++	 * frame's first pass, and for the second pass the first one's
++	 * picture in a texture of its own
++	 */
++	int initEnhance();
++	bool secondPassWanted(const DebayerParams &params) const;
++	bool secondPass(eGLImage &out, const DebayerParams &params);
++	void brightnessMap(eGLImage &out);
++	GLint ltmTextureUniform_ = -1;
++	GLint ltmVertexUniform_ = -1;
++	/* the output quad as a mesh of the brightness map's fineness */
++	std::vector<GLfloat> meshV_, meshT_;
++	std::vector<GLushort> meshI_;
++	unsigned int meshCells_[2] = { 0, 0 };
++	bool secondPassOk_ = false;
++	GLuint enhanceProgram_ = 0;
++	GLuint maskProgram_ = 0;
++	GLuint midTexture_ = 0, midFbo_ = 0;
++	GLuint maskTexture_ = 0, maskFbo_ = 0;
++	Size maskSize_;
+ 	int64_t gpuTimeNs_ = 0;
+ 	unsigned int gpuTimeFrames_ = 0;
+ 	int64_t statsNs_ = 0;

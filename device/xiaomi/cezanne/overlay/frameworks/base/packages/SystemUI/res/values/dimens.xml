@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Size of a panel pixel in micrometres (391.9 dpi: 25400 / 391.9). SystemUI sizes
+         the lockscreen fingerprint icon with it; the default (-1) gave a negative icon
+         size and a broken shape on the spot. -->
+    <item name="pixel_pitch" format="float" type="dimen">64.8</item>
+
+    <!-- Rounded display corners (user, with a photo of the 8dp / 8dp try): the
+         clock still sat in the left corner's curve, the battery had ~30dp
+         to the right edge. AOSP has 4dp on both sides. -->
+    <dimen name="status_bar_padding_start">14dp</dimen>
+    <dimen name="status_bar_padding_end">2dp</dimen>
+</resources>

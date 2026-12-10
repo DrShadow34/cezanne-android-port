@@ -1,0 +1,127 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] drm/panfrost: mt6885 releases its clocks at runtime suspend
+
+The GPU's core clock is MFGPLL and its bus clock mfgcfg's BG3D gate (MFG0
+domain, clock controller with runtime PM). Released only in system suspend
+(port 0054), they stayed prepared while the GPU idled with the phone
+awake: MFGPLL running and MFG0 held on blocked every SPM idle constraint
+deeper than cpu_buck_ldo (bus26m, syspll, dram; ATF's DBG_COND_BLOCK:
+MTCMOS_0 bit 2 and MFGPLL), screen on or off. GPU_PM_RT_UNPREPARE
+unprepares them in the runtime callbacks; mt6885 uses it with GPU_PM_RT
+(no reset line: rstc is NULL) and VREG_OFF, without CLK_DIS (system
+suspend runs the runtime callbacks through pm_runtime_force_suspend). The
+mt6885 quirk (timestamp enable in mfgcfg) runs at every power-on, so it
+is back after MFG0 was off.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c	2026-11-25 18:22:38.585975278 +0100
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c	2026-11-25 18:22:59.273516610 +0100
+@@ -429,6 +429,21 @@
+ 		panfrost_jm_enable_interrupts(pfdev);
+ }
+ 
++static int panfrost_rt_clk_on(struct panfrost_device *pfdev, struct clk *clk)
++{
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_UNPREPARE))
++		return clk_prepare_enable(clk);
++	return clk_enable(clk);
++}
++
++static void panfrost_rt_clk_off(struct panfrost_device *pfdev, struct clk *clk)
++{
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_UNPREPARE))
++		clk_disable_unprepare(clk);
++	else
++		clk_disable(clk);
++}
++
+ static int panfrost_device_runtime_resume(struct device *dev)
+ {
+ 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+@@ -439,15 +454,15 @@
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = clk_enable(pfdev->clock);
++		ret = panfrost_rt_clk_on(pfdev, pfdev->clock);
+ 		if (ret)
+ 			goto err_clk;
+ 
+-		ret = clk_enable(pfdev->bus_clock);
++		ret = panfrost_rt_clk_on(pfdev, pfdev->bus_clock);
+ 		if (ret)
+ 			goto err_bus_clk;
+ 
+-		ret = clk_enable(pfdev->bus_ace_clock);
++		ret = panfrost_rt_clk_on(pfdev, pfdev->bus_ace_clock);
+ 		if (ret)
+ 			goto err_bus_ace_clk;
+ 	}
+@@ -459,10 +474,10 @@
+ 
+ err_bus_ace_clk:
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+-		clk_disable(pfdev->bus_clock);
++		panfrost_rt_clk_off(pfdev, pfdev->bus_clock);
+ err_bus_clk:
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+-		clk_disable(pfdev->clock);
++		panfrost_rt_clk_off(pfdev, pfdev->clock);
+ err_clk:
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
+ 		reset_control_assert(pfdev->rstc);
+@@ -483,9 +498,9 @@
+ 	panfrost_gpu_power_off(pfdev);
+ 
+ 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+-		clk_disable(pfdev->bus_ace_clock);
+-		clk_disable(pfdev->bus_clock);
+-		clk_disable(pfdev->clock);
++		panfrost_rt_clk_off(pfdev, pfdev->bus_ace_clock);
++		panfrost_rt_clk_off(pfdev, pfdev->bus_clock);
++		panfrost_rt_clk_off(pfdev, pfdev->clock);
+ 		reset_control_assert(pfdev->rstc);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h	2026-11-25 18:22:38.754976638 +0100
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h	2026-11-25 18:22:59.272911144 +0100
+@@ -43,11 +43,17 @@
+  * @GPU_PM_VREG_OFF: Allow turning off regulators during system suspend
+  * @GPU_PM_RT: Allow disabling clocks and asserting the reset control during
+  *  system runtime suspend
++ * @GPU_PM_RT_UNPREPARE: With GPU_PM_RT, unprepare the clocks too (a MediaTek
++ *  PLL only powers down when unprepared, and a clock controller with runtime
++ *  PM keeps its power domain on while one of its clocks is prepared). System
++ *  suspend goes through the runtime callbacks then, so leave GPU_PM_CLK_DIS
++ *  out.
+  */
+ enum panfrost_gpu_pm {
+ 	GPU_PM_CLK_DIS,
+ 	GPU_PM_VREG_OFF,
+-	GPU_PM_RT
++	GPU_PM_RT,
++	GPU_PM_RT_UNPREPARE
+ };
+ 
+ /**
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c	2026-11-25 18:22:38.932978070 +0100
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c	2026-11-25 18:22:59.273747473 +0100
+@@ -1259,7 +1259,13 @@
+ 	.supply_names = default_supplies,
+ 	.num_pm_domains = 5,
+ 	.pm_domain_names = mediatek_pm_domains,
+-	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF),
++	/*
++	 * Clocks released at runtime suspend: the core clock is MFGPLL and the
++	 * bus clock mfgcfg's BG3D (MFG0 domain); either one prepared kept
++	 * MFGPLL running and MFG0 on, which blocks every SPM idle constraint
++	 * deeper than cpu_buck_ldo (bus26m, syspll, dram) while awake.
++	 */
++	.pm_features = BIT(GPU_PM_RT) | BIT(GPU_PM_RT_UNPREPARE) | BIT(GPU_PM_VREG_OFF),
+ 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
+ 	.vendor_quirk = panfrost_gpu_mt6885_quirk,
+ 	.timestamp_shift = 1,

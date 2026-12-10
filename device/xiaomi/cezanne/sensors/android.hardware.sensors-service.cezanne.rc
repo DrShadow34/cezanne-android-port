@@ -1,0 +1,6 @@
+service vendor.sensors-cezanne /vendor/bin/hw/android.hardware.sensors-service.cezanne
+    class hal
+    user system
+    group system
+    capabilities BLOCK_SUSPEND
+    rlimit rtprio 10 10

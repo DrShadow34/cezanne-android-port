@@ -1,0 +1,138 @@
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index e9675869..4ab71927 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -75,20 +75,64 @@ static constexpr float kExposureMinMSV = 1.4;
+ static constexpr double kCeilingMargin = 0.93;
+ static constexpr float kClippedGone = 0.001;
+ 
++/* frames the sensor still delivers with the manual exposure after a return to auto */
++static constexpr unsigned int kSettleFrames = 3;
++
+ Agc::Agc()
+ {
+ }
+ 
++int Agc::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++{
++	context.ctrlMap[&controls::ExposureTimeMode] =
++		ControlInfo(controls::ExposureTimeModeValues, controls::ExposureTimeModeAuto);
++	context.ctrlMap[&controls::ExposureTime] = ControlInfo(1, 1000000, 33333);
++	context.ctrlMap[&controls::AnalogueGainMode] =
++		ControlInfo(controls::AnalogueGainModeValues, controls::AnalogueGainModeAuto);
++	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(1.0f, 64.0f, 1.0f);
++	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-4.0f, 4.0f, 0.0f);
++	return 0;
++}
++
++void Agc::queueRequest([[maybe_unused]] IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] IPAFrameContext &frameContext,
++		       const ControlList &controls)
++{
++	const bool wasManual = manualExposure_ || manualGain_;
++	if (auto mode = controls.get(controls::ExposureTimeMode))
++		manualExposure_ = *mode == controls::ExposureTimeModeManual;
++	if (auto t = controls.get(controls::ExposureTime))
++		exposureTimeUs_ = *t;
++	if (auto mode = controls.get(controls::AnalogueGainMode))
++		manualGain_ = *mode == controls::AnalogueGainModeManual;
++	if (auto g = controls.get(controls::AnalogueGain))
++		gain_ = *g;
++	if (auto ev = controls.get(controls::ExposureValue))
++		ev_ = std::clamp(*ev, -4.0f, 4.0f);
++	if (wasManual && !manualExposure_ && !manualGain_)
++		settle_ = kSettleFrames;
++}
++
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			 double exposureMSV, double clipped)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+ 
+-	double error = kExposureOptimal - exposureMSV;
++	/*
++	 * The MSV is about linear in the exposure above its floor of 1:
++	 * ExposureValue scales the target's distance from it.
++	 */
++	const double target = std::clamp(1.0 + (kExposureOptimal - 1.0) * std::exp2(ev_),
++					 1.2, 4.6);
++	double error = target - exposureMSV;
+ 
+ 	const double product = exposure * again;
+-	if (clipped > kClippedMax && exposureMSV > kExposureMinMSV) {
++	/* a brighter picture asked for: the highlights may clip */
++	if (ev_ > 0.0f) {
++		ceiling_ = 0.0;
++	} else if (clipped > kClippedMax && exposureMSV > kExposureMinMSV) {
+ 		error = std::min(error, -std::min(clipped / kClippedMax, 2.5));
+ 		ceiling_ = product;
+ 	} else if (clipped > kClippedHold && error > 0) {
+@@ -184,6 +228,30 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
++	if (manualExposure_ || manualGain_) {
++		const auto &agc = context.configuration.agc;
++		if (manualExposure_) {
++			const double lines = exposureTimeUs_ / agc.lineDuration.get<std::micro>();
++			frameContext.sensor.exposure =
++				std::clamp(static_cast<int32_t>(std::lround(lines)),
++					   agc.exposureMin, agc.exposureMax);
++		} else {
++			frameContext.sensor.exposure = context.activeState.agc.exposure;
++		}
++		frameContext.sensor.gain = manualGain_
++			? std::clamp(static_cast<double>(gain_), agc.againMin, agc.againMax)
++			: context.activeState.agc.again;
++		return;
++	}
++
++	if (settle_) {
++		/* back to the automatic values: the frames in flight do not show them yet */
++		settle_--;
++		frameContext.sensor.exposure = context.activeState.agc.exposure;
++		frameContext.sensor.gain = context.activeState.agc.again;
++		return;
++	}
++
+ 	if (!stats->valid || context.activeState.af.holdAgc) {
+ 		/*
+ 		 * Use the new exposure and gain values calculated the last time
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 8d383e01..deed444a 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,6 +19,10 @@ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+@@ -34,6 +38,20 @@ private:
+ 	 * until clipping is gone.
+ 	 */
+ 	double ceiling_ = 0.0;
++
++	/*
++	 * Manual exposure time / gain (ExposureTimeMode / AnalogueGainMode
++	 * Manual): applied from the next frame on, the automatic values kept
++	 * to return to. Sticky like the controls: they hold until changed.
++	 */
++	bool manualExposure_ = false;
++	bool manualGain_ = false;
++	int32_t exposureTimeUs_ = 0;
++	float gain_ = 1.0f;
++	/* frames still exposed manually after the return to auto: not measured */
++	unsigned int settle_ = 0;
++	/* ExposureValue: bias of the AE target in EV */
++	float ev_ = 0.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

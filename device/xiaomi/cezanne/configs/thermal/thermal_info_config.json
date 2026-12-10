@@ -1,0 +1,228 @@
+{
+    "Sensors": [
+        {
+            "Name": "cpu-big0-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-big1-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-big2-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-big3-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-little0-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-little1-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-little2-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "cpu-little3-thermal",
+            "Type": "CPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                105.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "gpu0-thermal",
+            "Type": "GPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                95.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "gpu1-thermal",
+            "Type": "GPU",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                95.0,
+                "NaN",
+                "NaN",
+                115.0
+            ],
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "battery",
+            "Type": "BATTERY",
+            "HotThreshold": [
+                "NaN",
+                "NaN",
+                "NaN",
+                50.0,
+                "NaN",
+                "NaN",
+                "NaN"
+            ],
+            "HotHysteresis": [
+                0.0,
+                0.0,
+                0.0,
+                3.0,
+                0.0,
+                0.0,
+                0.0
+            ],
+            "Multiplier": 0.001,
+            "SendCallback": true
+        },
+        {
+            "Name": "ap-ntc-thermal",
+            "Type": "UNKNOWN",
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "board4-ntc-thermal",
+            "Type": "UNKNOWN",
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "mdpa-ntc-thermal",
+            "Type": "POWER_AMPLIFIER",
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "nrpa-ntc-thermal",
+            "Type": "POWER_AMPLIFIER",
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "bq25970",
+            "Type": "UNKNOWN",
+            "Multiplier": 0.001
+        },
+        {
+            "Name": "VIRTUAL-SKIN",
+            "Type": "SKIN",
+            "VirtualSensor": true,
+            "Formula": "MAXIMUM",
+            "Combination": [
+                "ap-ntc-thermal",
+                "board4-ntc-thermal",
+                "mdpa-ntc-thermal",
+                "nrpa-ntc-thermal"
+            ],
+            "Coefficient": [
+                "1.0",
+                "1.0",
+                "1.0",
+                "1.0"
+            ],
+            "Multiplier": 0.001,
+            "PollingDelay": 10000,
+            "SendCallback": true
+        }
+    ],
+    "CoolingDevices": [
+        {
+            "Name": "cpufreq-cpu0",
+            "Type": "CPU"
+        },
+        {
+            "Name": "cpufreq-cpu4",
+            "Type": "CPU"
+        },
+        {
+            "Name": "devfreq-13000000.gpu",
+            "Type": "GPU"
+        }
+    ]
+}

@@ -1,0 +1,338 @@
+simple: raw bursts: frames to the application at the sensor's rate, replayed later
+
+For sensor modes faster than the software ISP or an encoder (the IMX682
+at 1080p and 240 fps): libcamera_simple_burst() diverts the raw frames to
+a callback (one in n still goes through the ISP, for a viewfinder);
+libcamera_simple_replay() takes a stored frame back, into a buffer of its
+own and through the ISP to the next request waiting, with the frame's
+timestamp. While replaying the sensor's frames are ignored and the IPA's
+sensor controls dropped.
+---
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -23,6 +23,7 @@
+ #include <vector>
+ 
+ #include <linux/media-bus-format.h>
++#include <sys/mman.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -41,7 +42,9 @@
+ #include "libcamera/internal/converter.h"
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
++#include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/formats.h"
++#include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/media_device.h"
+ #include "libcamera/internal/pipeline_handler.h"
+@@ -283,6 +286,31 @@
+ 
+ } /* namespace */
+ 
++/*
++ * Raw bursts (the Redmi K30 Ultra's camera engine): for a while the raw
++ * frames go to the application as they come from the sensor, at its full
++ * rate, instead of through the software ISP (one in burstPreviewEvery_
++ * still does, for a viewfinder); later the application hands them back
++ * one by one and they take the ordinary way through the ISP into the
++ * requests waiting. Sensor modes faster than the ISP or an encoder
++ * (1080p at 240 fps) are recorded whole that way.
++ */
++extern "C" {
++struct libcamera_burst_ops {
++	void *user;
++	/* a raw frame while capturing (the pipeline's thread: copy it and return) */
++	void (*frame)(void *user, const void *data, size_t size, uint64_t timestamp_ns);
++};
++/* mode 0: off, 1: capture, 2: replay; -ENODEV: no such camera */
++__attribute__((visibility("default")))
++int libcamera_simple_burst(const char *id, int mode, unsigned int preview_every,
++			   const struct libcamera_burst_ops *ops);
++/* a stored frame into the ISP; -EAGAIN: no request or buffer free yet */
++__attribute__((visibility("default")))
++int libcamera_simple_replay(const char *id, const void *data, size_t size,
++			    uint64_t timestamp_ns);
++}
++
+ class SimpleCameraData : public Camera::Private
+ {
+ public:
+@@ -369,6 +397,25 @@
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
+ 
++	/* raw bursts, on the pipeline handler's thread */
++	int burstSet(int mode, unsigned int previewEvery, const libcamera_burst_ops *ops);
++	int burstReplay(const void *data, size_t size, uint64_t timestamp);
++	void burstReset();
++	const uint8_t *burstMap(FrameBuffer *buffer);
++	int burstMode_ = 0;
++	unsigned int burstPreviewEvery_ = 1;
++	unsigned int burstCount_ = 0;
++	uint32_t burstSequence_ = 0;
++	libcamera_burst_ops burstOps_ = {};
++	std::map<int, std::pair<void *, size_t>> burstMaps_;
++	struct BurstBuffer {
++		std::unique_ptr<FrameBuffer> buffer;
++		void *map;
++		size_t length;
++	};
++	std::vector<BurstBuffer> burstBuffers_;
++	std::vector<FrameBuffer *> burstFree_;
++
+ private:
+ 	void tryPipeline(unsigned int code, const Size &size);
+ 	static std::vector<const MediaPad *> routedSourcePads(MediaPad *sink);
+@@ -439,6 +486,29 @@
+ 	std::shared_ptr<MediaDevice> converter() { return converter_; }
+ 	bool swIspEnabled() const { return swIspEnabled_; }
+ 
++	/* raw bursts: from any thread */
++	int burstSet(SimpleCameraData *data, int mode, unsigned int previewEvery,
++		     const libcamera_burst_ops *ops)
++	{
++		return invokeMethod(&SimplePipelineHandler::burstSetLocal, ConnectionTypeBlocking,
++				    data, mode, previewEvery, ops);
++	}
++	int burstReplay(SimpleCameraData *data, const void *bytes, size_t size, uint64_t timestamp)
++	{
++		return invokeMethod(&SimplePipelineHandler::burstReplayLocal,
++				    ConnectionTypeBlocking, data, bytes, size, timestamp);
++	}
++	int burstSetLocal(SimpleCameraData *data, int mode, unsigned int previewEvery,
++			  const libcamera_burst_ops *ops)
++	{
++		return data->burstSet(mode, previewEvery, ops);
++	}
++	int burstReplayLocal(SimpleCameraData *data, const void *bytes, size_t size,
++			     uint64_t timestamp)
++	{
++		return data->burstReplay(bytes, size, timestamp);
++	}
++
+ protected:
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+ 
+@@ -942,6 +1012,25 @@
+ 		return;
+ 	}
+ 
++	if (useConversion_ && !rawStream_ && burstMode_ == 2) {
++		/* replaying: the sensor's frames are not wanted */
++		video_->queueBuffer(buffer);
++		return;
++	}
++	if (useConversion_ && !rawStream_ && burstMode_ == 1) {
++		const uint8_t *data = burstMap(buffer);
++		if (data && burstOps_.frame) {
++			DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
++			burstOps_.frame(burstOps_.user, data,
++					buffer->metadata().planes()[0].bytesused,
++					buffer->metadata().timestamp);
++		}
++		if (burstCount_++ % burstPreviewEvery_) {
++			video_->queueBuffer(buffer);
++			return;
++		}
++	}
++
+ 	/*
+ 	 * Record the sensor's timestamp in the request metadata. The request
+ 	 * needs to be obtained from the user-facing buffer, as internal
+@@ -1036,6 +1125,14 @@
+ 
+ void SimpleCameraData::conversionInputDone(FrameBuffer *buffer)
+ {
++	for (const BurstBuffer &b : burstBuffers_) {
++		if (b.buffer.get() == buffer) {
++			/* a replayed frame: its buffer is free for the next */
++			burstFree_.push_back(buffer);
++			return;
++		}
++	}
++
+ 	if (rawStream_) {
+ 		/* Complete the input buffer as with raw-only processing. */
+ 		Request *request = buffer->request();
+@@ -1076,6 +1173,10 @@
+ 
+ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
+ {
++	/* statistics of replayed frames say nothing about the scene now */
++	if (burstMode_ == 2)
++		return;
++
+ 	delayedCtrls_->push(sensorControls);
+ 	/*
+ 	 * Directly apply controls now if there is no frameStart signal.
+@@ -1091,6 +1192,111 @@
+ 	}
+ }
+ 
++/* the capture buffers stay mapped for a burst: a frame every 4 ms */
++const uint8_t *SimpleCameraData::burstMap(FrameBuffer *buffer)
++{
++	const FrameBuffer::Plane &plane = buffer->planes()[0];
++	auto it = burstMaps_.find(plane.fd.get());
++	if (it == burstMaps_.end()) {
++		const size_t length = plane.offset + plane.length;
++		void *map = mmap(nullptr, length, PROT_READ, MAP_SHARED, plane.fd.get(), 0);
++		if (map == MAP_FAILED)
++			return nullptr;
++		it = burstMaps_.emplace(plane.fd.get(), std::make_pair(map, length)).first;
++	}
++	return static_cast<const uint8_t *>(it->second.first) + plane.offset;
++}
++
++void SimpleCameraData::burstReset()
++{
++	burstMode_ = 0;
++	burstOps_ = {};
++	for (auto &[fd, map] : burstMaps_)
++		munmap(map.first, map.second);
++	burstMaps_.clear();
++	for (BurstBuffer &b : burstBuffers_)
++		munmap(b.map, b.length);
++	burstBuffers_.clear();
++	burstFree_.clear();
++}
++
++int SimpleCameraData::burstSet(int mode, unsigned int previewEvery,
++			       const libcamera_burst_ops *ops)
++{
++	if (!swIsp_ || !useConversion_ || rawStream_ || conversionBuffers_.empty())
++		return -EINVAL;
++
++	if (mode == 2 && burstBuffers_.empty()) {
++		/* buffers of the capture frames' size for the frames coming back */
++		const size_t length = conversionBuffers_[0]->planes()[0].length;
++		/* the system heap: the CMA ones are root's on Android */
++		DmaBufAllocator allocator(DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap);
++		if (!allocator.isValid())
++			return -ENOMEM;
++		for (unsigned int i = 0; i < 3; i++) {
++			UniqueFD fd = allocator.alloc("simple-burst", length);
++			if (!fd.isValid())
++				return -ENOMEM;
++			void *map = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED,
++					 fd.get(), 0);
++			if (map == MAP_FAILED)
++				return -ENOMEM;
++			std::vector<FrameBuffer::Plane> planes(1);
++			planes[0].fd = SharedFD(std::move(fd));
++			planes[0].offset = 0;
++			planes[0].length = length;
++			burstBuffers_.push_back({ std::make_unique<FrameBuffer>(planes), map, length });
++			burstFree_.push_back(burstBuffers_.back().buffer.get());
++		}
++	}
++
++	burstOps_ = ops ? *ops : libcamera_burst_ops{};
++	burstPreviewEvery_ = previewEvery ? previewEvery : 1;
++	burstCount_ = 0;
++	burstMode_ = mode;
++	return 0;
++}
++
++int SimpleCameraData::burstReplay(const void *data, size_t size, uint64_t timestamp)
++{
++	if (burstMode_ != 2)
++		return -EINVAL;
++	if (conversionQueue_.empty() || burstFree_.empty())
++		return -EAGAIN;
++
++	FrameBuffer *buffer = burstFree_.back();
++	const std::map<const Stream *, FrameBuffer *> &outputs = conversionQueue_.front().outputs;
++	Request *request = nullptr;
++	if (!outputs.empty() && outputs.begin()->second)
++		request = outputs.begin()->second->request();
++	if (!request)
++		return -EAGAIN;
++	burstFree_.pop_back();
++
++	for (const BurstBuffer &b : burstBuffers_) {
++		if (b.buffer.get() != buffer)
++			continue;
++		DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Write);
++		memcpy(b.map, data, std::min(size, b.length));
++	}
++	FrameMetadata &metadata = buffer->_d()->metadata();
++	metadata.status = FrameMetadata::FrameSuccess;
++	metadata.sequence = burstSequence_++;
++	metadata.timestamp = timestamp;
++	metadata.planes()[0].bytesused = size;
++
++	request->_d()->metadata().set(controls::SensorTimestamp, timestamp);
++	swIsp_->queueBuffers(request->sequence(), buffer, outputs);
++	conversionQueue_.pop_front();
++	return 0;
++}
++
++namespace {
++/* cameras by id, for the calls from outside */
++Mutex burstLock;
++std::map<std::string, SimpleCameraData *> burstCameras;
++} /* namespace */
++
+ /* Retrieve all source pads connected to a sink pad through active routes. */
+ std::vector<const MediaPad *> SimpleCameraData::routedSourcePads(MediaPad *sink)
+ {
+@@ -1826,6 +2032,7 @@
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+ 	data->frameInfo_.clear();
++	data->burstReset();
+ 	data->clearIncompleteRequests();
+ 	data->conversionBuffers_.clear();
+ 
+@@ -2117,6 +2324,10 @@
+ 		const std::string &id = data->sensor_->id();
+ 		std::shared_ptr<Camera> camera =
+ 			Camera::create(std::move(data), id, streams);
++		{
++			MutexLocker locker(burstLock);
++			burstCameras[id] = static_cast<SimpleCameraData *>(camera->_d());
++		}
+ 		registerCamera(std::move(camera));
+ 		registered = true;
+ 	}
+@@ -2232,6 +2443,36 @@
+ 	}
+ }
+ 
++extern "C" int libcamera_simple_burst(const char *id, int mode, unsigned int preview_every,
++				      const struct libcamera_burst_ops *ops)
++{
++	SimpleCameraData *data = nullptr;
++	{
++		MutexLocker locker(burstLock);
++		auto it = burstCameras.find(id);
++		if (it != burstCameras.end())
++			data = it->second;
++	}
++	if (!data)
++		return -ENODEV;
++	return data->pipe()->burstSet(data, mode, preview_every, ops);
++}
++
++extern "C" int libcamera_simple_replay(const char *id, const void *data, size_t size,
++				       uint64_t timestamp_ns)
++{
++	SimpleCameraData *camera = nullptr;
++	{
++		MutexLocker locker(burstLock);
++		auto it = burstCameras.find(id);
++		if (it != burstCameras.end())
++			camera = it->second;
++	}
++	if (!camera)
++		return -ENODEV;
++	return camera->pipe()->burstReplay(camera, data, size, timestamp_ns);
++}
++
+ REGISTER_PIPELINE_HANDLER(SimplePipelineHandler, "simple")
+ 
+ } /* namespace libcamera */

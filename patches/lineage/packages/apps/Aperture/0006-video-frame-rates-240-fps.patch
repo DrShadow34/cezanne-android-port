@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 14:15:00 +0100
+Subject: [PATCH] Video frame rates: 240 fps
+
+The Redmi K30 Ultra's main sensor has a mode at 240 fps; the list ended at
+120.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt b/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt
+--- a/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt
++++ b/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt
+@@ -9,7 +9,8 @@
+     FPS_24(24),
+     FPS_30(30),
+     FPS_60(60),
+-    FPS_120(120);
++    FPS_120(120),
++    FPS_240(240);
+ 
+     val range = value..value
+ 

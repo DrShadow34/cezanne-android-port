@@ -1,0 +1,18 @@
+[binaries]
+ar = '@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+c = ['@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang']
+cpp = ['@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang++']
+c_ld = 'lld'
+cpp_ld = 'lld'
+strip = '@NDK@/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=@PC@', 'PKG_CONFIG_SYSROOT_DIR=', 'pkg-config']
+
+# libcamera's C++ API crosses library boundaries (libcamera, -base, the IPA
+# module, the engine): one shared libc++, the NDK's libc++_shared.so (the
+# NDK clang's default)
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

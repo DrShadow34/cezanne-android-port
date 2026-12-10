@@ -1,0 +1,109 @@
+// libcamera 0.7.2 (+ cezanne-linux-port's camera patch + patches/) and the
+// czcam engine, built with the NDK by android17-cezanne camera/build-libcamera.sh:
+// simple pipeline + software ISP (GPU debayer through Android's EGL), the
+// simple IPA in process, tuning files from cezanne-linux-port. Copied next
+// to lib64/ and etc/ by scripts/sync-tree.sh.
+
+cc_defaults {
+    name: "cezanne_libcamera_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    // NDK build: DT_NEEDED is checked on the phone instead
+    check_elf_files: false,
+}
+
+cc_prebuilt_library_shared {
+    name: "libc++_shared",
+    defaults: ["cezanne_libcamera_defaults"],
+    srcs: ["lib64/libc++_shared.so"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera-base",
+    defaults: ["cezanne_libcamera_defaults"],
+    srcs: ["lib64/libcamera-base.so"],
+    shared_libs: ["libc++_shared"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera",
+    defaults: ["cezanne_libcamera_defaults"],
+    srcs: ["lib64/libcamera.so"],
+    shared_libs: ["libcamera-base", "libc++_shared", "libEGL", "libGLESv2"],
+}
+
+cc_prebuilt_library_shared {
+    name: "ipa_soft_simple",
+    defaults: ["cezanne_libcamera_defaults"],
+    relative_install_path: "libcamera/ipa",
+    srcs: ["lib64/libcamera/ipa/ipa_soft_simple.so"],
+    shared_libs: ["libcamera", "libcamera-base", "libc++_shared"],
+    required: [
+        "libcamera_tuning_hi1337.yaml",
+        "libcamera_tuning_imx682.yaml",
+        "libcamera_tuning_s5k3t2.yaml",
+        "libcamera_tuning_s5k5e9.yaml",
+        "libcamera_tuning_uncalibrated.yaml",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libczcam",
+    defaults: ["cezanne_libcamera_defaults"],
+    srcs: ["lib64/libczcam.so"],
+    shared_libs: ["libcamera", "libcamera-base", "libc++_shared", "liblog"],
+    export_include_dirs: ["include"],
+    // loaded at run time by libcamera
+    required: ["ipa_soft_simple", "libcamera_configuration.yaml"],
+}
+
+prebuilt_etc {
+    name: "libcamera_configuration.yaml",
+    vendor: true,
+    src: "etc/libcamera/configuration.yaml",
+    filename: "configuration.yaml",
+    sub_dir: "libcamera",
+}
+
+prebuilt_etc {
+    name: "libcamera_tuning_imx682.yaml",
+    vendor: true,
+    src: "etc/libcamera/ipa/simple/imx682.yaml",
+    filename: "imx682.yaml",
+    sub_dir: "libcamera/ipa/simple",
+}
+
+prebuilt_etc {
+    name: "libcamera_tuning_s5k3t2.yaml",
+    vendor: true,
+    src: "etc/libcamera/ipa/simple/s5k3t2.yaml",
+    filename: "s5k3t2.yaml",
+    sub_dir: "libcamera/ipa/simple",
+}
+
+prebuilt_etc {
+    name: "libcamera_tuning_hi1337.yaml",
+    vendor: true,
+    src: "etc/libcamera/ipa/simple/hi1337.yaml",
+    filename: "hi1337.yaml",
+    sub_dir: "libcamera/ipa/simple",
+}
+
+prebuilt_etc {
+    name: "libcamera_tuning_s5k5e9.yaml",
+    vendor: true,
+    src: "etc/libcamera/ipa/simple/s5k5e9.yaml",
+    filename: "s5k5e9.yaml",
+    sub_dir: "libcamera/ipa/simple",
+}
+
+prebuilt_etc {
+    name: "libcamera_tuning_uncalibrated.yaml",
+    vendor: true,
+    src: "etc/libcamera/ipa/simple/uncalibrated.yaml",
+    filename: "uncalibrated.yaml",
+    sub_dir: "libcamera/ipa/simple",
+}

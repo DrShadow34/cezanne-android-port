@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 15:00:00 +0100
+Subject: [PATCH] health: the schedule modes with a limit-only HAL
+
+Limit says it supports MODE_AUTO and MODE_MANUAL but had no
+onBatteryChanged for them: the base class threw "Unsupported operation"
+in system_server on every battery broadcast and in the boot phase (a boot
+loop once the user picked "Custom schedule").
+---
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/health/ccprovider/Limit.java b/lineage/lib/main/java/org/lineageos/platform/internal/health/ccprovider/Limit.java
+index fdc98a4..0f52ddc 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/health/ccprovider/Limit.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/health/ccprovider/Limit.java
+@@ -42,6 +42,26 @@ public class Limit extends ChargingControlProvider {
+         return setChargingLimit(targetPct);
+     }
+ 
++    /*
++     * The schedule modes with a HAL that only has a limit: hold the battery
++     * at SCHEDULE_HOLD_PCT from the start time on and lift the limit
++     * SCHEDULE_FINISH_MS before the target time. (Without this the base
++     * class threw: system_server died on every battery broadcast.)
++     */
++    private static final int SCHEDULE_HOLD_PCT = 80;
++    private static final long SCHEDULE_FINISH_MS = 60 * 60 * 1000;
++
++    @Override
++    protected boolean onBatteryChanged(float batteryPct, long startTime, long targetTime,
++            int configMode) {
++        final long now = System.currentTimeMillis();
++        final boolean inWindow = now >= startTime && now <= targetTime;
++        final boolean hold = inWindow && now < targetTime - SCHEDULE_FINISH_MS;
++        Log.i(TAG, "Current battery level: " + batteryPct + ", schedule: "
++                + (hold ? "holding at " + SCHEDULE_HOLD_PCT : inWindow ? "finishing" : "outside"));
++        return setChargingLimit(hold ? SCHEDULE_HOLD_PCT : 100) && inWindow;
++    }
++
+     @Override
+     protected void onEnabled() {
+         onReset();

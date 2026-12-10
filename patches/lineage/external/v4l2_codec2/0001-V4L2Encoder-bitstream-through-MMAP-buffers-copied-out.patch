@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 03:10:00 +0100
+Subject: [PATCH] V4L2Encoder: bitstream through MMAP buffers, copied out
+
+The encoder wrote its bitstream into the output blocks themselves
+(DMABUF), blocks of the basic linear pool from the cached system dma-buf
+heap. The MT6885 encoder does not snoop the CPU caches and nothing keeps
+them coherent (Codec2 maps without DMA_BUF_IOCTL_SYNC, videobuf2 keeps a
+re-queued dma-buf mapped): readers of recycled blocks got stale cache
+lines, corrupt slices ("cbp too large"). The device now writes into its
+own coherent MMAP buffers and the bitstream (~100 KB a frame) is copied
+into the block when the buffer comes back.
+
+Change-Id: Ib10d2a773b8851b3be37f327d8cf379d549e2fe6
+---
+ v4l2/V4L2Encoder.cpp | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 730827c..e181008 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -841,10 +841,13 @@ bool V4L2Encoder::enqueueOutputBuffer() {
+ 
+     size_t bufferId = buffer->bufferId();
+ 
+-    std::vector<int> fds;
+-    fds.push_back(bitstreamBuffer->dmabuf->handle()->data[0]);
+-    if (!std::move(*buffer).queueDMABuf(fds)) {
+-        ALOGE("Failed to queue output buffer using QueueDMABuf");
++    // The device writes into its own (coherent) MMAP buffers, the bitstream is copied into the
++    // block when the buffer comes back: blocks of the basic linear pool come from the cached
++    // system dma-buf heap, and with an encoder that does not snoop the CPU caches nothing kept
++    // them coherent (Codec2 maps without DMA_BUF_IOCTL_SYNC, videobuf2 keeps re-queued dma-bufs
++    // mapped): readers of recycled blocks got stale cache lines, corrupt slices.
++    if (!std::move(*buffer).queueMMap()) {
++        ALOGE("Failed to queue output buffer using QueueMMap");
+         onError();
+         return false;
+     }
+@@ -939,6 +942,16 @@ bool V4L2Encoder::dequeueOutputBuffer() {
+ 
+     std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
+             std::move(mOutputBuffers[buffer->bufferId()]);
++    if (encodedDataSize > 0) {
++        const uint8_t* src = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
++        C2WriteView view = bitstreamBuffer->dmabuf->map().get();
++        if (!src || view.error() != C2_OK || view.capacity() < encodedDataSize) {
++            ALOGE("Failed to copy the bitstream (%zu bytes)", encodedDataSize);
++            onError();
++            return false;
++        }
++        memcpy(view.data(), src + buffer->getPlaneDataOffset(0), encodedDataSize);
++    }
+     if (encodedDataSize > 0) {
+         if (!mInjectParamsBeforeIDR) {
+             // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
+@@ -1030,7 +1043,7 @@ bool V4L2Encoder::createOutputBuffers() {
+ 
+     // No memory is allocated here, we just generate a list of buffers on the output queue, which
+     // will hold memory handles to the real buffers.
+-    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_DMABUF) <
++    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_MMAP) <
+         kOutputBufferCount) {
+         ALOGE("Failed to create V4L2 output buffers.");
+         return false;
+-- 
+2.47.0

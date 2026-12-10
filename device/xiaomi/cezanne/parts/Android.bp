@@ -1,0 +1,15 @@
+// Device settings: the pop-up camera's lights and screen effect (Settings > System),
+// the panel's colour scheme and DC dimming (Settings > Display), the cameras' video codec
+// and bitrate (Settings > System)
+android_app {
+    name: "CezanneParts",
+    srcs: ["src/**/*.java"],
+    resource_dirs: ["res"],
+    certificate: "platform",
+    platform_apis: true,
+    privileged: true,
+    system_ext_specific: true,
+    optimize: {
+        enabled: false,
+    },
+}

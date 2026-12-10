@@ -1,0 +1,5 @@
+Name: egl
+Description: Android EGL (NDK)
+Version: 1.5
+Libs: -lEGL
+Cflags:

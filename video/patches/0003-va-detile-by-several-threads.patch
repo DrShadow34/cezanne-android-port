@@ -1,0 +1,180 @@
+Big pictures detiled by several threads
+
+MM21 -> NV12 of a 3840x2160 picture took one thread 8.6 ms, more than the
+hardware needs to decode it: a 4K stream at 60 pictures a second played at
+40. Bands of one row of luma tiles, taken by the caller and three helper
+threads that stay.
+---
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -2,6 +2,7 @@
+ /* cezanne VA-API driver: surfaces (linear NV12 / P010 / RGB dma-bufs, own or
+  * imported), export, detiling */
+ #include <errno.h>
++#include <stdatomic.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -410,12 +411,13 @@
+  * capture format's bytesperline as the tiled width.
+  */
+ static void detile_plane(uint8_t *dst, unsigned int dpitch, const uint8_t *src,
+-			 unsigned int stride, unsigned int th, unsigned int w, unsigned int h)
++			 unsigned int stride, unsigned int th, unsigned int w, unsigned int y0,
++			 unsigned int y1)
+ {
+ 	unsigned int xt = stride / 16, tsize = 16 * th, y, tx;
+ 	unsigned int ncols = (w + 15) / 16;
+ 
+-	for (y = 0; y < h; y++) {
++	for (y = y0; y < y1; y++) {
+ 		const uint8_t *row = src + (y / th) * xt * tsize + (y % th) * 16;
+ 		uint8_t *d = dst + y * dpitch;
+ 
+@@ -453,13 +455,13 @@
+ }
+ 
+ static void detile_plane_10(uint8_t *dst, unsigned int dpitch, const uint8_t *src,
+-			    unsigned int stride, unsigned int th, unsigned int w, unsigned int h,
+-			    bool av1)
++			    unsigned int stride, unsigned int th, unsigned int w, unsigned int y0,
++			    unsigned int y1, bool av1)
+ {
+ 	unsigned int xt = stride / 16, tsize = 20 * th, y, tx, k;
+ 	unsigned int ncols = (w + 15) / 16;
+ 
+-	for (y = 0; y < h; y++) {
++	for (y = y0; y < y1; y++) {
+ 		unsigned int r = y % th, j = y % 4;
+ 		size_t rowbase = (size_t)(y / th) * xt * tsize;
+ 		uint16_t *d = (uint16_t *)(dst + y * dpitch);
+@@ -485,6 +487,104 @@
+ 	}
+ }
+ 
++/*
++ * A picture is detiled in bands of one row of luma tiles (32 rows, with
++ * their 16 rows of chroma), and big pictures by a few threads: one took
++ * 8.6 ms for 3840x2160, more than the hardware for decoding it. The helpers
++ * stay; whoever is free takes the next band (a helper on a slow core takes
++ * fewer). One picture at a time has them, a second caller works alone.
++ */
++#define DT_HELPERS	3
++#define DT_MIN_BANDS	24	/* 720p and less: one thread */
++
++struct dt_job {
++	uint8_t *map;
++	const uint8_t *luma, *chroma;
++	unsigned int pitch, stride, w, h, bands;
++	size_t luma_size;
++	bool ten, av1;
++	atomic_uint next;
++};
++
++static pthread_mutex_t dt_lock = PTHREAD_MUTEX_INITIALIZER, dt_owner = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t dt_wake = PTHREAD_COND_INITIALIZER, dt_idle = PTHREAD_COND_INITIALIZER;
++static struct dt_job *dt_cur;
++static unsigned int dt_gen, dt_active, dt_threads;
++
++static void dt_bands(struct dt_job *j)
++{
++	unsigned int b, ch = (j->h + 1) / 2;
++
++	while ((b = atomic_fetch_add(&j->next, 1)) < j->bands) {
++		unsigned int y0 = b * 32, y1 = y0 + 32 < j->h ? y0 + 32 : j->h;
++		unsigned int c0 = b * 16, c1 = c0 + 16 < ch ? c0 + 16 : ch;
++
++		if (j->ten) {
++			detile_plane_10(j->map, j->pitch, j->luma, j->stride, 32, j->w, y0, y1,
++					j->av1);
++			if (c0 < c1)
++				detile_plane_10(j->map + j->luma_size, j->pitch, j->chroma,
++						j->stride, 16, j->w, c0, c1, j->av1);
++		} else {
++			detile_plane(j->map, j->pitch, j->luma, j->stride, 32, j->w, y0, y1);
++			if (c0 < c1)
++				detile_plane(j->map + j->luma_size, j->pitch, j->chroma, j->stride,
++					     16, j->w, c0, c1);
++		}
++	}
++}
++
++static void *dt_helper(void *arg)
++{
++	unsigned int seen = 0;
++
++	(void)arg;
++	pthread_mutex_lock(&dt_lock);
++	for (;;) {
++		struct dt_job *j;
++
++		while (!dt_cur || dt_gen == seen)
++			pthread_cond_wait(&dt_wake, &dt_lock);
++		seen = dt_gen;
++		j = dt_cur;
++		dt_active++;
++		pthread_mutex_unlock(&dt_lock);
++		dt_bands(j);
++		pthread_mutex_lock(&dt_lock);
++		if (!--dt_active)
++			pthread_cond_signal(&dt_idle);
++	}
++	return NULL;
++}
++
++static void dt_run(struct dt_job *j)
++{
++	if (j->bands < DT_MIN_BANDS || pthread_mutex_trylock(&dt_owner)) {
++		dt_bands(j);
++		return;
++	}
++	pthread_mutex_lock(&dt_lock);
++	while (dt_threads < DT_HELPERS) {
++		pthread_t t;
++
++		if (pthread_create(&t, NULL, dt_helper, NULL))
++			break;
++		pthread_detach(t);
++		dt_threads++;
++	}
++	dt_cur = j;
++	dt_gen++;
++	pthread_cond_broadcast(&dt_wake);
++	pthread_mutex_unlock(&dt_lock);
++	dt_bands(j);
++	pthread_mutex_lock(&dt_lock);
++	dt_cur = NULL;
++	while (dt_active)
++		pthread_cond_wait(&dt_idle, &dt_lock);
++	pthread_mutex_unlock(&dt_lock);
++	pthread_mutex_unlock(&dt_owner);
++}
++
+ /* s's capture buffer, detiled into an NV12 / P010 buffer of s's layout (fd -1: not a dma-buf) */
+ void cvd_detile_to(struct cvd_context *c, const struct cvd_surface *s, uint8_t *map, int fd)
+ {
+@@ -499,16 +599,15 @@
+ 		w = s->pitch / bpp & ~15u;
+ 	if (fd >= 0)
+ 		cvd_ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+-	if (s->p010 && c->cap_10bit) {
+-		bool av1 = c->profile == VAProfileAV1Profile0;
++	{
++		struct dt_job j = {
++			.map = map, .luma = cb->map[0], .chroma = cb->map[1], .pitch = s->pitch,
++			.stride = c->cap_stride, .w = w, .h = h, .bands = (h + 31) / 32,
++			.luma_size = s->luma_size, .ten = s->p010 && c->cap_10bit,
++			.av1 = c->profile == VAProfileAV1Profile0,
++		};
+ 
+-		detile_plane_10(map, s->pitch, cb->map[0], c->cap_stride, 32, w, h, av1);
+-		detile_plane_10(map + s->luma_size, s->pitch, cb->map[1], c->cap_stride, 16, w,
+-				(h + 1) / 2, av1);
+-	} else {
+-		detile_plane(map, s->pitch, cb->map[0], c->cap_stride, 32, w, h);
+-		detile_plane(map + s->luma_size, s->pitch, cb->map[1], c->cap_stride, 16, w,
+-			     (h + 1) / 2);
++		dt_run(&j);
+ 	}
+ 	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+ 	if (fd >= 0)

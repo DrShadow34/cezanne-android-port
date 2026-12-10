@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 16:10:00 +0100
+Subject: [PATCH] QHD and UHD at 60 frames a second are ordinary recordings
+
+The camera and the HEVC encoder follow the sensor there now, so the
+shutter records as at any other size, with sound; a burst is taken where
+"True fps" asks for one.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -1222,10 +1222,9 @@
+     fun updateBurstCapacity() {
+         val video = _cameraConfiguration.value as? CameraConfiguration.Video
+         val fps = (video?.videoFrameRate ?: videoFrameRate.value)?.value ?: 30
+-        // Above 1080p more than 30 frames a second exist as a burst only: neither the
+-        // camera's processing nor an encoder follows the sensor there
+-        burstRequired = fps > 30 &&
+-                (video?.videoQuality == Quality.UHD || video?.videoQuality == Quality.QHD)
++        // No size needs a burst any more: QHD and UHD at 60 frames a second are recorded as
++        // they come (HEVC at UHD)
++        burstRequired = false
+         burstEnabled.value = trueFrameRate.value || burstRequired
+         val pixels = when {
+             fps >= 240 -> 1920L * 1080

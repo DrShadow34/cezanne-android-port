@@ -1,0 +1,55 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 16:45:00 +0100
+Subject: [PATCH] audio: primary module accepts analog wired devices
+
+Module::populateConnectedDevicePort refuses every device with a
+connection type and asks the module to override it; ModulePrimary does
+not, so a wired headset (OUT_HEADSET / IN_HEADSET, connection analog)
+could never be connected and audio stayed on the speaker. Analog wired
+devices use the primary streams' PCMs: there is nothing to probe, and
+the mix ports' static profiles apply (case 2 in connectExternalDevice).
+
+---
+diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
+index 9e4e9e7..842f56c 100644
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -33,6 +33,7 @@ using aidl::android::hardware::audio::common::hasMmapFlag;
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+ using aidl::android::hardware::audio::core::StreamDescriptor;
++using aidl::android::media::audio::common::AudioDeviceDescription;
+ using aidl::android::media::audio::common::AudioInputFlags;
+ using aidl::android::media::audio::common::AudioIoFlags;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
+@@ -170,4 +171,16 @@ ndk::ScopedAStatus ModulePrimary::getFlushFromFrameSupport(const AudioPortConfig
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++// Analog wired devices (headset, headphones, headset mic) play / record through the primary
++// streams' PCMs: nothing to probe, the mix ports' static profiles apply.
++ndk::ScopedAStatus ModulePrimary::populateConnectedDevicePort(AudioPort* audioPort,
++                                                              int32_t nextPortId) {
++    if (audioPort->ext.getTag() == AudioPortExt::device &&
++        audioPort->ext.get<AudioPortExt::device>().device.type.connection ==
++                AudioDeviceDescription::CONNECTION_ANALOG) {
++        return ndk::ScopedAStatus::ok();
++    }
++    return Module::populateConnectedDevicePort(audioPort, nextPortId);
++}
++
+ }  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
+index 0d2bf67..c1997b7 100644
+--- a/audio/aidl/default/include/core-impl/ModulePrimary.h
++++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
+@@ -52,6 +52,9 @@ class ModulePrimary final : public Module {
+             int32_t bufferSizeFrames, int32_t frameSizeBytes, MmapBufferDescriptor* desc) override;
+     int32_t getNominalLatencyMs(
+             const ::aidl::android::media::audio::common::AudioPortConfig& portConfig) override;
++    ndk::ScopedAStatus populateConnectedDevicePort(
++            ::aidl::android::media::audio::common::AudioPort* audioPort,
++            int32_t nextPortId) override;
+ 
+   private:
+     ChildInterface<ITelephony> mTelephony;

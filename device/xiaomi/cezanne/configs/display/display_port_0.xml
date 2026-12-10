@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Built-in panel (DSI, port 0). drm_hwcomposer writes brightness / 0.8 * 2047
+    as the panel's DBV (ro.vendor.hwc.drm.backlight_linear, hbm_from), which is
+    about linear in light output; brightness above 0.9 is the panel's high
+    brightness mode (one level: the panel's peak, 1200 nits in highlights and
+    about 800 on a white screen; 0.8 .. 0.9 stays at 500). Without this file the range started at backlight 0.0 = DBV 0,
+    black on the AMOLED. The bottom is DBV 12, the dimmest level the user still
+    found readable (with config_screenBrightnessSettingMinimumFloat, which
+    would otherwise raise it). The nits are estimates (MIUI: 500 at the top);
+    adaptive brightness maps lux to them (overlay config.xml).
+-->
+<displayConfiguration>
+    <screenBrightnessMap>
+        <point>
+            <value>0.0047</value>
+            <nits>2.9</nits>
+        </point>
+        <point>
+            <value>0.8</value>
+            <nits>500.0</nits>
+        </point>
+        <point>
+            <value>1.0</value>
+            <nits>1200.0</nits>
+        </point>
+    </screenBrightnessMap>
+    <screenBrightnessDefault>0.24</screenBrightnessDefault>
+    <!-- The range above 0.8 is for HDR layers only (sunlight is LiveDisplay's
+         outdoor mode, the same panel mode): minimumLux out of reach. -->
+    <highBrightnessMode enabled="true">
+        <transitionPoint>0.8</transitionPoint>
+        <minimumLux>1000000</minimumLux>
+        <timing>
+            <timeWindowSecs>1800</timeWindowSecs>
+            <timeMaxSecs>1800</timeMaxSecs>
+            <timeMinSecs>1</timeMinSecs>
+        </timing>
+        <allowInLowPowerMode>false</allowInLowPowerMode>
+        <minimumHdrPercentOfScreen>0.2</minimumHdrPercentOfScreen>
+    </highBrightnessMode>
+    <!-- HDR: the display brightness with an HDR layer on screen, from the SDR
+         brightness. Up to 8 x in the backlight's range (to 500 nits at SDR
+         62), 500 nits up to SDR 100, above that the panel's high brightness
+         mode with its 1200 nits peak (nothing between 500 and 1200: the panel
+         has no level there; the SDR layers are dimmed by the compositor).
+         A 16:9 player in portrait (25 % of the screen) counts. -->
+    <hdrBrightnessConfig>
+        <brightnessMap>
+            <point>
+                <first>0</first>
+                <second>1200</second>
+            </point>
+            <point>
+                <first>10000</first>
+                <second>1200</second>
+            </point>
+        </brightnessMap>
+        <brightnessIncreaseDebounceMillis>0</brightnessIncreaseDebounceMillis>
+        <brightnessDecreaseDebounceMillis>1000</brightnessDecreaseDebounceMillis>
+        <screenBrightnessRampIncrease>2.0</screenBrightnessRampIncrease>
+        <screenBrightnessRampDecrease>2.0</screenBrightnessRampDecrease>
+        <minimumHdrPercentOfScreenForNbm>0.1</minimumHdrPercentOfScreenForNbm>
+        <minimumHdrPercentOfScreenForHbm>0.2</minimumHdrPercentOfScreenForHbm>
+        <allowInLowPowerMode>false</allowInLowPowerMode>
+        <sdrHdrRatioMap>
+            <point>
+                <first>2.9</first>
+                <second>8.0</second>
+            </point>
+            <point>
+                <first>62.5</first>
+                <second>8.0</second>
+            </point>
+            <point>
+                <first>100.0</first>
+                <second>5.0</second>
+            </point>
+            <point>
+                <first>101.0</first>
+                <second>11.9</second>
+            </point>
+            <point>
+                <first>125.0</first>
+                <second>9.7</second>
+            </point>
+            <point>
+                <first>180.0</first>
+                <second>6.8</second>
+            </point>
+            <point>
+                <first>250.0</first>
+                <second>4.9</second>
+            </point>
+            <point>
+                <first>350.0</first>
+                <second>3.5</second>
+            </point>
+            <point>
+                <first>500.0</first>
+                <second>2.4</second>
+            </point>
+        </sdrHdrRatioMap>
+    </hdrBrightnessConfig>
+</displayConfiguration>

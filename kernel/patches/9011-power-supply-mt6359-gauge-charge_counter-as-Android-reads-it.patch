@@ -1,0 +1,28 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] power: supply: mt6359-gauge: charge_counter as Android reads
+ it
+
+Android takes charge_counter as the remaining charge in uAh (Settings
+showed "2 mAh" at 98 %: the coulomb counter's running total). Same value
+as charge_now.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/power/supply/mt6359-gauge.c b/drivers/power/supply/mt6359-gauge.c
+--- a/drivers/power/supply/mt6359-gauge.c	2026-11-17 03:44:59.051970635 +0100
++++ b/drivers/power/supply/mt6359-gauge.c	2026-11-17 03:44:59.057582837 +0100
+@@ -444,7 +444,13 @@ static int gauge_get_property(struct pow
+ 				      g->q_full - g->q_empty);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+-		val->intval = g->car_total;
++		/*
++		 * Android (BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER, the
++		 * health HAL): the remaining charge in uAh, not the coulomb
++		 * counter's running total.
++		 */
++		val->intval = clamp_t(s64, g->q - g->q_empty, 0,
++				      g->q_full - g->q_empty);
+ 		break;
+ 	case POWER_SUPPLY_PROP_TEMP:
+ 		val->intval = g->temp;

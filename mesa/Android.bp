@@ -1,0 +1,57 @@
+// Mesa 26.2.5 + the Mali-G77 patches (cezanne-linux-port software-patches/mesa),
+// built with the NDK by android17-cezanne mesa/build-mesa.sh: panfrost GLES
+// (EGL loader: ro.hardware.egl / persist.graphics.egl = mesa) and PanVK
+// (ro.hardware.vulkan = panfrost). Buffer metadata through minigbm's
+// gralloc0 module (Mesa's cros u_gralloc; ro.hardware.gralloc = minigbm).
+// Copied next to lib64/ by scripts/sync-tree.sh.
+
+cc_defaults {
+    name: "cezanne_mesa_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    // NDK build: SONAMEs differ from the module names, DT_NEEDED is checked
+    // on the phone instead
+    check_elf_files: false,
+}
+
+cc_prebuilt_library_shared {
+    name: "libgallium_dri",
+    defaults: ["cezanne_mesa_defaults"],
+    srcs: ["lib64/libgallium_dri.so"],
+    shared_libs: ["liblog", "libsync", "libz"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libEGL_mesa",
+    defaults: ["cezanne_mesa_defaults"],
+    relative_install_path: "egl",
+    srcs: ["lib64/libEGL_mesa.so"],
+    shared_libs: ["libgallium_dri", "libhardware", "liblog", "libnativewindow", "libsync"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLESv1_CM_mesa",
+    defaults: ["cezanne_mesa_defaults"],
+    relative_install_path: "egl",
+    srcs: ["lib64/libGLESv1_CM_mesa.so"],
+    shared_libs: ["libgallium_dri"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLESv2_mesa",
+    defaults: ["cezanne_mesa_defaults"],
+    relative_install_path: "egl",
+    srcs: ["lib64/libGLESv2_mesa.so"],
+    shared_libs: ["libgallium_dri"],
+}
+
+cc_prebuilt_library_shared {
+    name: "vulkan.panfrost",
+    defaults: ["cezanne_mesa_defaults"],
+    relative_install_path: "hw",
+    srcs: ["lib64/libvulkan_panfrost.so"],
+    shared_libs: ["libhardware", "liblog", "libnativewindow", "libsync", "libz"],
+}

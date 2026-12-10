@@ -1,0 +1,205 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] usb: mtu3: runtime-suspend without a Type-C partner
+
+Both mtu3 and its xHCI child forbid runtime PM at probe, so the SSUSB
+clocks (infracfg_ao ssusb / ssusb_xhci gates, UNIVPLL behind them) and
+the PHY stayed on with no cable: ATF's DBG_COND_BLOCK showed INFRA_2 bit
+31 (ssusb_xhci_cg) and UNIVPLL holding the SPM's bus26m / syspll / dram
+idle levels whenever the phone was awake, cable or not.
+
+mtu3 now holds a runtime PM reference on itself and on the xHCI child
+while the Type-C port reports a partner (role switch: any role but none)
+and drops both when it is gone; with power/control = auto from userspace
+they autosuspend 4 s later (clocks gated, PHY off). The attach takes the
+references again before the role switch touches a register; there is no
+remote-wakeup syscon on this SoC's node, so nothing else has to wake
+them. With a cable in nothing changes. System sleep leaves a
+runtime-suspended controller as it is (a second suspend would reach the
+IP with its clocks gated); the next runtime resume sets up an IP the
+deepest SPM suspend reset (port 0083).
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff --git a/drivers/usb/host/xhci-mtk.c b/drivers/usb/host/xhci-mtk.c
+--- a/drivers/usb/host/xhci-mtk.c	2026-11-26 02:10:02.200162986 +0100
++++ b/drivers/usb/host/xhci-mtk.c	2026-11-26 02:11:14.348385452 +0100
+@@ -834,8 +834,25 @@
+ 	return ret;
+ }
+ 
++/* runtime-suspended: clocks off already, left so (see mtu3_suspend()) */
++static int __maybe_unused xhci_mtk_system_suspend(struct device *dev)
++{
++	if (pm_runtime_status_suspended(dev))
++		return 0;
++
++	return xhci_mtk_suspend(dev);
++}
++
++static int __maybe_unused xhci_mtk_system_resume(struct device *dev)
++{
++	if (pm_runtime_status_suspended(dev))
++		return 0;
++
++	return xhci_mtk_resume(dev);
++}
++
+ static const struct dev_pm_ops xhci_mtk_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(xhci_mtk_suspend, xhci_mtk_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(xhci_mtk_system_suspend, xhci_mtk_system_resume)
+ 	SET_RUNTIME_PM_OPS(xhci_mtk_runtime_suspend,
+ 			   xhci_mtk_runtime_resume, NULL)
+ };
+diff --git a/drivers/usb/mtu3/mtu3_dr.c b/drivers/usb/mtu3/mtu3_dr.c
+--- a/drivers/usb/mtu3/mtu3_dr.c	2026-11-26 02:10:01.490159748 +0100
++++ b/drivers/usb/mtu3/mtu3_dr.c	2026-11-26 02:12:50.389857295 +0100
+@@ -8,6 +8,10 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/string_choices.h>
+ #include "mtu3.h"
+ #include "mtu3_dr.h"
+@@ -126,6 +130,58 @@
+ 	return 0;
+ }
+ 
++/* the xHCI child that ssusb_host_init() created (dual role) */
++static struct device *ssusb_xhci_dev(struct ssusb_mtk *ssusb)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++
++	if (ssusb->xhci_dev)
++		return ssusb->xhci_dev;
++
++	np = of_get_compatible_child(ssusb->dev->of_node, "mediatek,mtk-xhci");
++	if (!np)
++		return NULL;
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (pdev)
++		ssusb->xhci_dev = &pdev->dev;	/* put in ssusb_otg_switch_exit() */
++
++	return ssusb->xhci_dev;
++}
++
++/*
++ * Runtime PM only without a Type-C partner: while one is attached the
++ * controller and its xHCI child stay powered, as before. Without one both
++ * may runtime-suspend (power/control = auto from userspace), which gates
++ * the SSUSB clocks and the PHY: they kept the SPM's bus26m / syspll / dram
++ * idle levels blocked whenever the phone was awake off the cable. There is
++ * no remote-wakeup syscon on this SoC's node, so the Type-C attach is what
++ * powers them up again, before the role switch touches a register.
++ */
++static void ssusb_partner_hold(struct ssusb_mtk *ssusb, bool partner)
++{
++	struct device *xhci;
++
++	if (partner == ssusb->partner_held)
++		return;
++
++	xhci = ssusb_xhci_dev(ssusb);
++	if (partner) {
++		pm_runtime_get_sync(ssusb->dev);
++		if (xhci)
++			pm_runtime_get_sync(xhci);
++	} else {
++		if (xhci) {
++			pm_runtime_mark_last_busy(xhci);
++			pm_runtime_put_autosuspend(xhci);
++		}
++		pm_runtime_mark_last_busy(ssusb->dev);
++		pm_runtime_put_autosuspend(ssusb->dev);
++	}
++	ssusb->partner_held = partner;
++}
++
+ static void ssusb_mode_sw_work(struct work_struct *work)
+ {
+ 	struct otg_switch_mtk *otg_sx =
+@@ -133,8 +189,12 @@
+ 	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
+ 	struct mtu3 *mtu = ssusb->u3d;
+ 	enum usb_role desired_role = otg_sx->desired_role;
++	bool partner = desired_role != USB_ROLE_NONE;
+ 	enum usb_role current_role;
+ 
++	if (partner)
++		ssusb_partner_hold(ssusb, true);
++
+ 	current_role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
+ 
+ 	/* the Type-C port's view of the cable, see ssusb_gadget_ip_sleep_check() */
+@@ -148,7 +208,7 @@
+ 	}
+ 
+ 	if (current_role == desired_role)
+-		return;
++		goto out;
+ 
+ 	dev_dbg(ssusb->dev, "set role : %s\n", usb_role_string(desired_role));
+ 	mtu3_dbg_trace(ssusb->dev, "set role : %s", usb_role_string(desired_role));
+@@ -182,6 +242,9 @@
+ 		dev_err(ssusb->dev, "invalid role\n");
+ 	}
+ 	pm_runtime_put(ssusb->dev);
++out:
++	if (!partner)
++		ssusb_partner_hold(ssusb, false);
+ }
+ 
+ static void ssusb_set_mode(struct otg_switch_mtk *otg_sx, enum usb_role role)
+@@ -340,4 +403,5 @@
+ 
+ 	cancel_work_sync(&otg_sx->dr_work);
+ 	usb_role_switch_unregister(otg_sx->role_sw);
++	put_device(ssusb->xhci_dev);
+ }
+diff --git a/drivers/usb/mtu3/mtu3.h b/drivers/usb/mtu3/mtu3.h
+--- a/drivers/usb/mtu3/mtu3.h	2026-11-26 02:10:01.830161298 +0100
++++ b/drivers/usb/mtu3/mtu3.h	2026-11-26 02:11:14.347537608 +0100
+@@ -270,6 +270,9 @@
+ 	bool kept_powered;
+ 	bool ip_lost;
+ 	bool no_partner;
++	/* runtime PM references held while a Type-C partner is attached */
++	bool partner_held;
++	struct device *xhci_dev;
+ 	struct dentry *dbgfs_root;
+ 	/* usb wakeup for host mode */
+ 	bool uwk_en;
+diff --git a/drivers/usb/mtu3/mtu3_plat.c b/drivers/usb/mtu3/mtu3_plat.c
+--- a/drivers/usb/mtu3/mtu3_plat.c	2026-11-26 02:10:01.648160468 +0100
++++ b/drivers/usb/mtu3/mtu3_plat.c	2026-11-26 02:11:14.348232555 +0100
+@@ -615,13 +615,25 @@
+ 	return ret;
+ }
+ 
++/*
++ * Runtime-suspended (no Type-C partner, mtu3_dr.c): clocks and PHY are off
++ * already; the system sleep callbacks leave it so (a second suspend would
++ * touch the IP with its clocks gated). The next runtime resume also sets
++ * up an IP that the deepest SPM suspend reset.
++ */
+ static int __maybe_unused mtu3_suspend(struct device *dev)
+ {
++	if (pm_runtime_status_suspended(dev))
++		return 0;
++
+ 	return mtu3_suspend_common(dev, PMSG_SUSPEND);
+ }
+ 
+ static int __maybe_unused mtu3_resume(struct device *dev)
+ {
++	if (pm_runtime_status_suspended(dev))
++		return 0;
++
+ 	return mtu3_resume_common(dev, PMSG_SUSPEND);
+ }
+ 

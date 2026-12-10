@@ -1,0 +1,144 @@
+simple IPA: AE and AWB locks
+
+draft::AeLock and draft::AwbLock (bool, sticky): the automatic exposure
+keeps its exposure time and gain, the white balance its gains and colour
+temperature, until released: Android's CONTROL_AE_LOCK / CONTROL_AWB_LOCK
+(a panorama's frames, a locked metering point).
+---
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -91,6 +91,7 @@
+ 		ControlInfo(controls::AnalogueGainModeValues, controls::AnalogueGainModeAuto);
+ 	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(1.0f, 64.0f, 1.0f);
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-4.0f, 4.0f, 0.0f);
++	context.ctrlMap[&controls::draft::AeLock] = ControlInfo(false, true, false);
+ 	return 0;
+ }
+ 
+@@ -110,6 +111,8 @@
+ 		gain_ = *g;
+ 	if (auto ev = controls.get(controls::ExposureValue))
+ 		ev_ = std::clamp(*ev, -4.0f, 4.0f);
++	if (auto lock = controls.get(controls::draft::AeLock))
++		locked_ = *lock;
+ 	if (wasManual && !manualExposure_ && !manualGain_)
+ 		settle_ = kSettleFrames;
+ }
+@@ -269,11 +272,12 @@
+ 		return;
+ 	}
+ 
+-	if (!stats->valid || context.activeState.af.holdAgc) {
++	if (!stats->valid || context.activeState.af.holdAgc || locked_) {
+ 		/*
+ 		 * Use the new exposure and gain values calculated the last time
+ 		 * there were valid stats; or the autofocus is scanning, and
+-		 * an exposure change would change the noise in its measure.
++		 * an exposure change would change the noise in its measure;
++		 * or the exposure is locked (AeLock).
+ 		 */
+ 		frameContext.sensor.exposure = context.activeState.agc.exposure;
+ 		frameContext.sensor.gain = context.activeState.agc.again;
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -52,6 +52,8 @@
+ 	unsigned int settle_ = 0;
+ 	/* ExposureValue: bias of the AE target in EV */
+ 	float ev_ = 0.0f;
++	/* AeLock: the automatic values stay as they are */
++	bool locked_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -36,8 +36,10 @@
+ 
+ } /* namespace */
+ 
+-int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	context.ctrlMap[&controls::draft::AwbLock] = ControlInfo(false, true, false);
++
+ 	/*
+ 	 * Optional locus: the raw R/G and B/G of a neutral surface under
+ 	 * illuminants of known colour temperature.  With it, every tile of the
+@@ -76,6 +78,15 @@
+ 	return 0;
+ }
+ 
++void Awb::queueRequest([[maybe_unused]] IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] IPAFrameContext &frameContext,
++		       const ControlList &controls)
++{
++	if (auto lock = controls.get(controls::draft::AwbLock))
++		locked_ = *lock;
++}
++
+ void Awb::prepare(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+@@ -191,6 +202,12 @@
+ 	if (!stats->valid)
+ 		return;
+ 
++	if (locked_) {
++		metadata.set(controls::ColourTemperature,
++			     context.activeState.awb.temperatureK);
++		return;
++	}
++
+ 	if (!locus_.empty()) {
+ 		/*
+ 		 * Keep the last gains when nothing can be measured: the first
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -23,6 +23,9 @@
+ 
+ 	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
+ 	void prepare(IPAContext &context,
+ 		     const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+@@ -45,6 +48,8 @@
+ 	/* neutral surfaces under the illuminants of interest, by ct */
+ 	std::vector<LocusPoint> locus_;
+ 	bool converged_ = false;
++	/* AwbLock: the gains stay as they are */
++	bool locked_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/libcamera/control_ids_draft.yaml b/src/libcamera/control_ids_draft.yaml
+--- a/src/libcamera/control_ids_draft.yaml
++++ b/src/libcamera/control_ids_draft.yaml
+@@ -321,4 +321,20 @@
+         Strength of the local tone mapping relative to the tuning file's
+         (1.0); 0.0 turns it off.
+ 
++  - AeLock:
++      type: bool
++      direction: in
++      description: |
++        Holds the automatic exposure where it is: exposure time and gain stay
++        as they are until the lock is released (ANDROID_CONTROL_AE_LOCK).
++        Sticky: it holds until changed.
++
++  - AwbLock:
++      type: bool
++      direction: in
++      description: |
++        Holds the white balance where it is: the colour gains and the
++        colour temperature stay as they are until the lock is released
++        (ANDROID_CONTROL_AWB_LOCK). Sticky: it holds until changed.
++
+ ...

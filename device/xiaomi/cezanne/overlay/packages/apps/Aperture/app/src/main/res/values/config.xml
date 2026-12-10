@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Aperture on the Redmi K30 Ultra: the camera HAL exposes each sensor as
+     its own camera (0 main, 1 front, 2 ultrawide, 3 macro, 4 mono): offer
+     the rear lenses; the mono "depth" camera stays out of the selector. -->
+<resources>
+    <bool name="config_enableAuxCameras">true</bool>
+    <string-array name="config_ignoredAuxCameraIds">
+        <item>4</item>
+    </string-array>
+    <!-- 60, 120 and 240 fps are sensor modes of the main camera for streams up
+         to 1080p. At 1080p the H.264 encoder takes 120 frames a second: 240
+         there is for "True fps". Above 1080p 60 fps exists as a raw burst
+         only (the app takes one there whatever "True fps" says); 120 and 240
+         not at all. -->
+    <string-array name="config_additionalVideoConfigurations">
+        <item>0</item> <item>qhd|uhd</item> <item>-120|-240</item>
+    </string-array>
+</resources>

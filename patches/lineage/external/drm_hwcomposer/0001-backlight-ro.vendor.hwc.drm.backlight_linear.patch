@@ -1,0 +1,62 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:05:00 +0100
+Subject: [PATCH] backlight: ro.vendor.hwc.drm.backlight_linear
+
+A backlight whose sysfs "scale" is "unknown" gets the HLG OETF applied,
+which suits a backlight with a perceptual response. The Redmi K30 Ultra's
+AMOLED DBV (0..2047) is about linear in light output but its panel driver
+does not declare the scale: with HLG on top of the framework's own
+perceptual slider curve the slider became linear in DBV and the lowest
+useful levels sat in its bottom few percent. The property selects the
+"linear" path (brightness * max) without changing the kernel.
+
+---
+diff --git a/utils/SysfsBacklightController.cpp b/utils/SysfsBacklightController.cpp
+index 4135785..28587e2 100644
+--- a/utils/SysfsBacklightController.cpp
++++ b/utils/SysfsBacklightController.cpp
+@@ -25,6 +25,7 @@
+ #include <android-base/strings.h>
+ 
+ #include "utils/log.h"
++#include "utils/properties.h"
+ 
+ // NOLINTNEXTLINE(cert-err58-cpp,warnings-as-errors)
+ static const std::string kBasePath = "/sys/class/backlight";
+@@ -134,7 +135,8 @@ auto SysfsBacklightController::CreateInstanceFromName(
+   // If the scale is "linear", the hardware handles the perceptual encoding.
+   // Otherwise (unknown or "non-linear"), the hardware is "passthrough" and we must
+   // apply the HLG OETF in the HAL.
+-  bool hw_handles_encoding = file_contents == "linear";
++  bool hw_handles_encoding =
++      file_contents == "linear" || Properties::BacklightIsLinear();
+ 
+   ALOGI("Backlight %s (powered=%s max=%d %s encoding)", path.str().c_str(),
+         powered ? "yes" : "no", max,
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index f8063a9..b89f1da 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -168,4 +168,10 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
+   return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
+ }
+ 
++// The backlight is linear in light output although sysfs "scale" does not
++// say so (e.g. "unknown"): write the brightness without the HLG OETF.
++auto Properties::BacklightIsLinear() -> bool {
++  return (property_get_bool("ro.vendor.hwc.drm.backlight_linear", 0) != 0);
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/utils/properties.h b/utils/properties.h
+index 1c9b182..b0ca3ca 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -38,6 +38,7 @@ class Properties {
+   static auto GetDevicePath() -> std::string;
+   static auto UseColorPipeline() -> bool;
+   static auto DropDrmMasterAfterInit() -> bool;
++  static auto BacklightIsLinear() -> bool;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
+ };

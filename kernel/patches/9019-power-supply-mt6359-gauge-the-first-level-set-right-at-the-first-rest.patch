@@ -1,0 +1,75 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] power: supply: mt6359-gauge: the first level set right at the first rest
+
+The level starts from the open-circuit estimate at the first update, under
+whatever current flows then. On a charger it stands high by the charge's
+polarization: after a reboot on the laptop's port (0.37 A) 78 % for ~74 %
+by the counter. Charging held off, the voltage fell 4.279 -> 4.169 V in 40
+s, then ~2 mV a minute (4.161 V after 4 min): a short pause at the probe
+does not get there. Since 9018 the pull towards the estimate waits for a
+rest, and then takes 1/128 an update.
+
+The first level is provisional: the first rest (30 min under 50 mA)
+replaces it with the estimate at once, logged ("rested: ... mAh").
+
+Android-only (android17-cezanne kernel/patches).
+---
+--- a/drivers/power/supply/mt6359-gauge.c
++++ b/drivers/power/supply/mt6359-gauge.c
+@@ -130,6 +130,7 @@
+ 	int prev_uv, prev_ua;
+ 	u64 prev_ns;
+ 	u64 rest_ns;		/* boottime since the battery is at rest */
++	bool provisional;	/* the level from the first estimate, not rested */
+ 	u64 win_ns;		/* the window for the average current: start */
+ 	s64 win_nah;		/* and the charge counted in it */
+ 	s32 car_last;
+@@ -351,6 +352,7 @@
+ 
+ 	if (!g->valid) {
+ 		g->q = q_ocv;
++		g->provisional = true;
+ 		g->rest_ns = now;
+ 		g->win_ns = now;
+ 		g->win_nah = 0;
+@@ -359,7 +361,7 @@
+ 		s64 dnah = (s64)(car - g->car_last) * MT6359_CAR_LSB_NAH;
+ 		s64 dq = div_s64(dnah, 1000);
+ 		s64 span = g->q_full - g->q_empty, above = g->q - g->q_empty;
+-		bool corr;
++		bool corr, rested;
+ 
+ 		/* the average current from the counter, over 1 s at least */
+ 		g->win_nah += dnah;
+@@ -371,7 +373,8 @@
+ 			g->win_ns = now;
+ 			g->win_nah = 0;
+ 		}
+-		corr = now - g->rest_ns >= REST_MIN_NS;
++		rested = now - g->rest_ns >= REST_MIN_NS;
++		corr = rested;
+ 		if (abs(g->curr_ua) < OCV_CORR_MAX_UA) {
+ 			if (g->curr_ua < 0 && above < div_s64(span * CORR_LOW_PCT, 100))
+ 				corr = true;
+@@ -381,8 +384,20 @@
+ 
+ 		g->car_total += dq;
+ 		g->q += dq;
+-		if (corr)
++		/*
++		 * The first estimate, taken under whatever current flowed at the
++		 * probe (on a charger ~4 points high, the polarization fading
++		 * over tens of minutes), is set right at the first rest.
++		 */
++		if (rested && g->provisional) {
++			dev_info(g->dev, "rested: %lld -> %lld mAh (estimate %d mV)\n",
++				 div_s64(g->q, 1000), div_s64(q_ocv, 1000),
++				 g->ocv_uv / 1000);
++			g->q = q_ocv;
++			g->provisional = false;
++		} else if (corr) {
+ 			g->q += (q_ocv - g->q) >> OCV_CORR_SHIFT;
++		}
+ 	}
+ 	g->car_last = car;
+ 

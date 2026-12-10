@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 02:00:00 +0100
+Subject: [PATCH] Options bar: a button per effect, 64 MP, RAW, shutter speed
+
+- Bokeh, HDR and Night as buttons of their own (on / off) instead of one
+  button cycling through the effects.
+- "64 MP": the high resolution photo sizes as a preference (they were
+  always on through the overlay: with a camera that has slow, larger
+  sizes every photo session would run in them).
+- "RAW": the RAW capture preference from the settings, in the bar.
+- Shutter speed: automatic, 1/30 .. 1/4000 s by tapping (long press:
+  automatic); AE off with the exposure time and sensitivity 0, which the
+  camera HAL reads as "pick the gain".
+- RAW with an effect: CameraX refuses that at bind time ("output format
+  (3) is not supported"), the app crashed at every start. JPEG then.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -159,6 +159,12 @@
+     private val capturePreviewLayout by lazy { findViewById<CapturePreviewLayout>(R.id.capturePreviewLayout) }
+     private val countDownView by lazy { findViewById<CountDownView>(R.id.countDownView) }
+     private val effectButton by lazy { findViewById<Button>(R.id.effectButton) }
++    private val bokehButton by lazy { findViewById<Button>(R.id.bokehButton) }
++    private val hdrButton by lazy { findViewById<Button>(R.id.hdrButton) }
++    private val nightButton by lazy { findViewById<Button>(R.id.nightButton) }
++    private val hiResButton by lazy { findViewById<Button>(R.id.hiResButton) }
++    private val rawButton by lazy { findViewById<Button>(R.id.rawButton) }
++    private val shutterSpeedButton by lazy { findViewById<Button>(R.id.shutterSpeedButton) }
+     private val exposureLevel by lazy { findViewById<VerticalSlider>(R.id.exposureLevel) }
+     private val focusLevel by lazy { findViewById<VerticalSlider>(R.id.focusLevel) }
+     private val flashButton by lazy { findViewById<ImageButton>(R.id.flashButton) }
+@@ -270,6 +276,10 @@
+     private var manualFocus = false
+     private var manualFocusDistance: Float? = null
+ 
++    // Shutter speed: null = automatic exposure; else the exposure time, with the
++    // sensitivity left to the camera (sensitivity 0 in the request)
++    private var manualExposureNs: Long? = null
++
+     private val handler = object : Handler(Looper.getMainLooper()) {
+         override fun handleMessage(msg: Message) {
+             super.handleMessage(msg)
+@@ -452,6 +462,16 @@
+         videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
+         videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
+         effectButton.setOnClickListener { viewModel.cycleExtensionMode() }
++        bokehButton.setOnClickListener { viewModel.toggleExtensionMode(ExtensionMode.BOKEH) }
++        hdrButton.setOnClickListener { viewModel.toggleExtensionMode(ExtensionMode.HDR) }
++        nightButton.setOnClickListener { viewModel.toggleExtensionMode(ExtensionMode.NIGHT) }
++        hiResButton.setOnClickListener { viewModel.toggleHighResolution() }
++        rawButton.setOnClickListener { viewModel.toggleRawImageCapture() }
++        shutterSpeedButton.setOnClickListener { cycleShutterSpeed() }
++        shutterSpeedButton.setOnLongClickListener {
++            setShutterSpeed(null)
++            true
++        }
+         gridButton.setOnClickListener { viewModel.cycleGridMode() }
+         timerButton.setOnClickListener { viewModel.toggleTimerMode() }
+         micButton.setOnClickListener { viewModel.toggleVideoMicrophoneEnabled() }
+@@ -1221,12 +1241,38 @@
+                         else -> R.string.effect_none
+                     }
+                 )
++                // One button per effect: lit when it is the current one
++                bokehButton.alpha = if (photoEffect == ExtensionMode.BOKEH) 1f else 0.5f
++                hdrButton.alpha = if (photoEffect == ExtensionMode.HDR) 1f else 0.5f
++                nightButton.alpha = if (photoEffect == ExtensionMode.NIGHT) 1f else 0.5f
++            }
++        }
++
++        launch {
++            viewModel.cameraConfiguration.collectLatest { cameraConfiguration ->
++                // The options of their own in the bar: what the camera has, lit when on
++                val photo = cameraConfiguration as? CameraConfiguration.Photo
++                val camera = photo?.camera
++                bokehButton.isVisible = camera?.supportsExtensionMode(ExtensionMode.BOKEH) == true
++                hdrButton.isVisible = camera?.supportsExtensionMode(ExtensionMode.HDR) == true
++                nightButton.isVisible = camera?.supportsExtensionMode(ExtensionMode.NIGHT) == true
++                hiResButton.isVisible = photo != null
++                hiResButton.alpha = if (photo?.enableHighResolution == true) 1f else 0.5f
++                rawButton.isVisible = camera?.supportedPhotoOutputFormats?.contains(
++                    PhotoOutputFormat.RAW_JPEG
++                ) == true
++                rawButton.alpha = when (photo?.photoOutputFormat) {
++                    PhotoOutputFormat.RAW, PhotoOutputFormat.RAW_JPEG -> 1f
++                    else -> 0.5f
++                }
++                shutterSpeedButton.isVisible = photo != null
+             }
+         }
+ 
+         launch {
+             viewModel.isPhotoEffectButtonVisible.collectLatest { isPhotoEffectButtonVisible ->
+-                effectButton.isVisible = isPhotoEffectButtonVisible
++                // Replaced by a button per effect
++                effectButton.isVisible = false && isPhotoEffectButtonVisible
+             }
+         }
+ 
+@@ -1662,6 +1708,8 @@
+             manualFocus = false
+             manualFocusDistance = null
+             focusLevel.isVisible = false
++            manualExposureNs = null
++            updateShutterSpeedButton()
+ 
+             // Set Camera2 CaptureRequest options
+             val options = CaptureRequestOptions.Builder()
+@@ -1727,10 +1775,45 @@
+         applyManualFocus()
+     }
+ 
++    private fun updateShutterSpeedButton() {
++        shutterSpeedButton.text = manualExposureNs?.let {
++            "1/${1_000_000_000L / it}"
++        } ?: "Auto"
++        shutterSpeedButton.alpha = if (manualExposureNs != null) 1f else 0.5f
++    }
++
++    private fun setShutterSpeed(exposureNs: Long?) {
++        manualExposureNs = exposureNs
++        updateShutterSpeedButton()
++        applyManualFocus()
++    }
++
++    /**
++     * Automatic, then 1/30 s to 1/4000 s, and around again (a long press: automatic).
++     */
++    private fun cycleShutterSpeed() {
++        val speeds = listOf(30L, 60L, 125L, 250L, 500L, 1000L, 2000L, 4000L).map {
++            1_000_000_000L / it
++        }
++        val index = manualExposureNs?.let { speeds.indexOf(it) } ?: -1
++        setShutterSpeed(speeds.getOrNull(index + 1))
++    }
++
++    /**
++     * The manual controls on top of the session's own options: focus and shutter speed.
++     */
+     private fun applyManualFocus() {
+         val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: return
+         val base = baseCaptureRequestOptions ?: return
+         val builder = CaptureRequestOptions.Builder.from(base)
++        manualExposureNs?.let {
++            builder.setCaptureRequestOption(
++                CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF
++            )
++            builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, it)
++            // 0: the camera HAL picks the sensitivity for the exposure it last metered
++            builder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, 0)
++        }
+         if (manualFocus) {
+             builder.setCaptureRequestOption(
+                 CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -945,6 +945,7 @@
+                     preferencesRepository.enableZsl,
+                     preferencesRepository.usePhotoJpegUltraHdr,
+                     preferencesRepository.enableRawImageCapture,
++                    preferencesRepository.enableHighResolution,
+                     preferencesRepository.disableJpegWithRaw,
+                     preferencesRepository.videoStabilization,
+                     preferencesRepository.videoMirrorMode,
+@@ -1384,6 +1385,42 @@
+     }
+ 
+     /**
++     * Switch an extension mode on, or off again if it is the current one.
++     */
++    fun toggleExtensionMode(extensionMode: Int) =
++        updateConfiguration<CameraConfiguration.Photo> { cameraConfiguration ->
++            val newExtensionMode = when (cameraConfiguration.extensionMode) {
++                extensionMode -> ExtensionMode.NONE
++                else -> extensionMode
++            }
++            if (cameraConfiguration.camera.supportsExtensionMode(newExtensionMode)) {
++                preferencesRepository.photoEffect.value = newExtensionMode
++            }
++
++            // The output format depends on it
++            createInitialCameraConfiguration(
++                camera = cameraConfiguration.camera,
++                cameraMode = cameraConfiguration.cameraMode,
++            )
++        }
++
++    /**
++     * Toggle RAW capture (the preference: the configuration follows it).
++     */
++    fun toggleRawImageCapture() {
++        preferencesRepository.enableRawImageCapture.value =
++            !preferencesRepository.enableRawImageCapture.value
++    }
++
++    /**
++     * Toggle the high resolution photo sizes.
++     */
++    fun toggleHighResolution() {
++        preferencesRepository.enableHighResolution.value =
++            !preferencesRepository.enableHighResolution.value
++    }
++
++    /**
+      * Cycle the extension mode.
+      */
+     fun cycleExtensionMode() =
+@@ -1667,6 +1704,11 @@
+             val photoOutputFormat = when {
+                 inSingleCaptureMode.value -> PhotoOutputFormat.JPEG
+ 
++                // Extensions only give JPEG: RAW with one of them was refused by CameraX
++                // at bind time, and the app crashed at every start
++                preferencesRepository.photoEffect.value != ExtensionMode.NONE ->
++                    PhotoOutputFormat.JPEG
++
+                 enableRawImageCapture
+                         && disableJpegWithRaw
+                         && camera.supportedPhotoOutputFormats.contains(
+@@ -1690,7 +1732,8 @@
+                 camera2Options = buildPhotoCamera2Options(camera, photoCaptureMode),
+                 photoCaptureMode = photoCaptureMode,
+                 photoAspectRatio = preferencesRepository.photoAspectRatio.value,
+-                enableHighResolution = overlaysRepository.enableHighResolution,
++                enableHighResolution = overlaysRepository.enableHighResolution &&
++                        preferencesRepository.enableHighResolution.value,
+                 photoOutputFormat = photoOutputFormat,
+             )
+         }
+diff --git a/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt b/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
+--- a/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
++++ b/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
+@@ -156,6 +156,15 @@
+     ).asPreferenceHolder()
+ 
+     /**
++     * Photos at the sensor's high resolution sizes (slower than 20 fps), where the camera
++     * has any and the overlay allows it. A toggle in the options bar.
++     */
++    val enableHighResolution = primitivePreference(
++        key = "enable_high_resolution",
++        defaultValue = false,
++    ).asPreferenceHolder()
++
++    /**
+      * Whether storing JPEG should be disabled when using RAW.
+      */
+     val disableJpegWithRaw = primitivePreference(
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -168,6 +168,51 @@
+                 android:drawableTop="@drawable/ic_blur_off"
+                 android:text="@string/effect_none" />
+ 
++            <Button
++                android:id="@+id/bokehButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_effect_bokeh"
++                android:text="@string/effect_bokeh"
++                android:visibility="gone" />
++
++            <Button
++                android:id="@+id/hdrButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_hdr_on"
++                android:text="@string/effect_hdr"
++                android:visibility="gone" />
++
++            <Button
++                android:id="@+id/nightButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_clear_night"
++                android:text="@string/effect_night"
++                android:visibility="gone" />
++
++            <Button
++                android:id="@+id/hiResButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_aspect_ratio"
++                android:text="64 MP"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
++                android:id="@+id/rawButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_raw_on"
++                android:text="RAW"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
++                android:id="@+id/shutterSpeedButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_shutter_speed"
++                android:text="Auto"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
+             <!-- Video mode specific settings -->
+             <Button
+                 android:id="@+id/videoQualityButton"
+diff --git a/app/src/main/res/drawable/ic_shutter_speed.xml b/app/src/main/res/drawable/ic_shutter_speed.xml
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_shutter_speed.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: Material Design Authors / Google LLC
++     SPDX-License-Identifier: Apache-2.0
++-->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="#000000"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M9.4,10.5l4.77,-8.26C13.47,2.09 12.75,2 12,2c-2.4,0 -4.6,0.85 -6.32,2.25l3.66,6.35 0.06,-0.1zM21.54,9c-0.92,-2.92 -3.15,-5.26 -6,-6.34L11.88,9h9.66zM21.8,10h-7.49l0.29,0.5 4.76,8.25C21,16.97 22,14.61 22,12c0,-0.69 -0.07,-1.35 -0.2,-2zM8.54,12l-3.9,-6.75C3.01,7.03 2,9.39 2,12c0,0.69 0.07,1.35 0.2,2h7.49l-1.15,-2zM2.46,15c0.92,2.92 3.15,5.26 6,6.34L12.12,15L2.46,15zM13.73,15l-3.9,6.76c0.7,0.15 1.42,0.24 2.17,0.24 2.4,0 4.6,-0.85 6.32,-2.25l-3.66,-6.35 -0.93,1.6z" />
++</vector>

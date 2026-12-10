@@ -1,0 +1,19 @@
+// AIDL lights HAL for the AW2015 notification LED (rgb:status)
+cc_binary {
+    name: "android.hardware.light-service.cezanne",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.light-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.light-service.cezanne.xml"],
+    srcs: ["Lights.cpp"],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "android.hardware.light-V2-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wthread-safety",
+    ],
+}

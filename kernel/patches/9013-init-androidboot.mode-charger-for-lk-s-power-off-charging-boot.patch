@@ -1,0 +1,38 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] init: androidboot.mode=charger for lk's power-off charging
+ boot
+
+lk marks a boot caused by a charger (phone off, charger plugged in) with
+androidboot.bootreason=usb; Android's init wants androidboot.mode=charger
+for its charger mode (charging screen, no full boot). Added to the
+command line from an early_param handler.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/init/main.c b/init/main.c
+--- a/init/main.c	2026-11-17 04:54:26.237423624 +0100
++++ b/init/main.c	2026-11-17 04:54:26.243264022 +0100
+@@ -269,6 +269,23 @@ static int __init loglevel(char *str)
+ 
+ early_param("loglevel", loglevel);
+ 
++/*
++ * Android's charger mode for MediaTek's power-off charging boot: a charger
++ * plugged into the phone while it is off makes lk start the kernel with
++ * androidboot.bootreason=usb (and without a modem image); Android's init
++ * runs its charger mode on androidboot.mode=charger. Appended here, before
++ * the command line is saved.
++ */
++static int __init android_bootreason(char *buf)
++{
++	if (buf && !strcmp(buf, "usb") &&
++	    !strstr(boot_command_line, "androidboot.mode="))
++		strlcat(boot_command_line, " androidboot.mode=charger",
++			COMMAND_LINE_SIZE);
++	return 0;
++}
++early_param("androidboot.bootreason", android_bootreason);
++
+ #ifdef CONFIG_BLK_DEV_INITRD
+ static void * __init get_boot_config_from_initrd(size_t *_size)
+ {

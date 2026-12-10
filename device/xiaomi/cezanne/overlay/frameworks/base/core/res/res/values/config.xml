@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AW2015 RGB notification LED (android.hardware.light-service.cezanne) -->
+    <bool name="config_intrusiveNotificationLed">true</bool>
+
+    <!-- Refresh rate: the panel's modes are 121.72 and 60.86 Hz (DRM). With
+         the default cap of 60.00 even the 60.86 Hz render rate was out and the
+         UI drew at 121.72 / 3 = 40.6 fps. No default cap; the peak default
+         above 121.72 (an integer, 120 would drop the 121.72 Hz mode). The
+         Settings list (Lineage's peak refresh rate, the panel's exact rates)
+         picks 60.86 Hz: a physical vote, the scan switches to that mode. -->
+    <integer name="config_defaultRefreshRate">0</integer>
+    <integer name="config_defaultPeakRefreshRate">122</integer>
+
+    <!-- Always-on display: SystemUI's DozeService; the display dozes in the
+         panel's own low-power mode (drm_hwcomposer, DOZE / DOZE_SUSPEND), which
+         keeps the picture through suspend -->
+    <string name="config_dozeComponent" translatable="false">com.android.systemui/com.android.systemui.doze.DozeService</string>
+    <bool name="config_dozeAlwaysOnDisplayAvailable">true</bool>
+    <!-- a finger on the fingerprint spot while dozing: the touch controller's gesture
+         mode through the sensors HAL -->
+    <string name="config_dozeUdfpsLongPressSensorType" translatable="false">org.cezanne.sensor.udfps_long_press</string>
+    <!-- a tap anywhere while dozing (the touch controller's gesture mode through
+         the sensors HAL): with the always-on display asleep (SystemUI, Settings.Secure
+         doze_always_on_timeout) it comes back, else the lock screen ("Tap to check
+         phone") -->
+    <string name="config_dozeTapSensorType" translatable="false">org.cezanne.sensor.single_tap</string>
+    <!-- Suspend whenever no display needs the CPU (DOZE_SUSPEND too), not only
+         with every display off: else the AOD kept the system awake
+         (PowerManager.SuspendLockout held) -->
+    <bool name="config_powerDecoupleAutoSuspendModeFromDisplay">true</bool>
+
+    <!-- Brightness range: DBV 12 .. 2047 (12 / 2047, see display_port_0.xml);
+         the default minimum (int 10 = 0.0354) would be DBV 72 -->
+    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.0047</item>
+    <item name="config_screenBrightnessSettingMaximumFloat" format="float" type="dimen">1.0</item>
+
+    <!-- Adaptive brightness: the Arch port's curve (cezanne-autobrightness,
+         raised there from MIUI's for "too dim indoors"; MIUI V14.0.5.0's
+         config_autoBrightnessDisplayValuesNits gives 87 nits at 137 lux, this
+         one 201): [0,10] [2,22] [5,40] [10,65] [30,110] [80,160] [200,230]
+         [500,320] [1000,410] [2000,470] [4000,500] lux / nits, interpolated
+         in log10(1 + lux) at the points below (Android's spline is linear in
+         lux). The front light sensor sits behind the panel and reads low;
+         cezanne-sensor-cal loads its factory calibration as MIUI did. Nits
+         through display_port_0.xml's map (500 at the top, as MIUI's). Above
+         ~1000 lux LiveDisplay's outdoor mode adds the panel's HBM. -->
+    <bool name="config_automatic_brightness_available">true</bool>
+    <integer-array name="config_autoBrightnessLevels">
+        <item>1</item> <item>2</item> <item>3</item> <item>5</item> <item>7</item> <item>10</item>
+        <item>15</item> <item>20</item> <item>30</item> <item>40</item> <item>60</item> <item>80</item>
+        <item>100</item> <item>140</item> <item>200</item> <item>300</item> <item>400</item> <item>500</item>
+        <item>700</item> <item>1000</item> <item>1500</item> <item>2000</item> <item>3000</item> <item>4000</item>
+    </integer-array>
+    <array name="config_autoBrightnessDisplayValuesNits">
+        <item>10</item> <item>18</item> <item>22</item> <item>29</item> <item>40</item> <item>52</item>
+        <item>65</item> <item>81</item> <item>93</item> <item>110</item> <item>125</item> <item>145</item>
+        <item>160</item> <item>177</item> <item>203</item> <item>230</item> <item>270</item> <item>298</item>
+        <item>320</item> <item>364</item> <item>410</item> <item>445</item> <item>470</item> <item>488</item>
+        <item>500</item>
+    </array>
+    <!-- brighten after 1 s (MIUI's), dim after 2 s (Arch's) -->
+    <integer name="config_autoBrightnessBrighteningLightDebounce">1000</integer>
+    <integer name="config_autoBrightnessDarkeningLightDebounce">2000</integer>
+
+    <!-- USB-C analog headset: the sound card's jack is an input device ("cezanne
+         Headset Jack", SW_HEADPHONE_INSERT / SW_MICROPHONE_INSERT) -->
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
+
+    <!-- no "safe media volume" warning / cap for headphones (user's request;
+         sound dosage, config_safe_sound_dosage_enabled, is off by default) -->
+    <bool name="config_safe_media_volume_enabled">false</bool>
+    <!-- the modem handles SIM removal / insertion itself (radio HAL: +ESIMS):
+         no "restart to use the SIM" dialogs -->
+    <bool name="config_hotswapCapable">true</bool>
+    <!-- two SIM slots (one tray): the radio HAL reports a card per physical slot -->
+    <integer name="config_num_physical_slots">2</integer>
+    <!-- no hardware keys: a navigation bar. Without it SystemUI's back gesture
+         (EdgeBackGestureHandler) is never attached; the home swipe is the launcher's
+         and worked anyway -->
+    <bool name="config_showNavigationBar">true</bool>
+    <!-- the fingerprint sensor under the display: centre and radius in panel pixels
+         (the HAL's SensorProps say the same) -->
+    <integer-array name="config_udfps_sensor_props" translatable="false">
+        <item>540</item>
+        <item>1833</item>
+        <item>101</item>
+    </integer-array>
+    <!-- Double tap to wake (Settings > Display > Tap to wake): the power HAL's
+         DOUBLE_TAP_TO_WAKE hint writes the touch controller's double_tap_wake
+         (its gesture mode in suspend, KEY_WAKEUP). -->
+    <bool name="config_supportDoubleTapWake">true</bool>
+    <!-- Lift to check phone: the sensor hub's pick-up gesture (sensors HAL) -->
+    <bool name="config_dozePulsePickup">true</bool>
+</resources>

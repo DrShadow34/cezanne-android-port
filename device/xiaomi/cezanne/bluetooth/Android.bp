@@ -1,0 +1,11 @@
+// Sets the controller's public address from nvdata (see cezanne-btaddr.c);
+// run by init.cezanne.connsys.sh
+cc_binary {
+    name: "cezanne-btaddr",
+    vendor: true,
+    srcs: ["cezanne-btaddr.c"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

@@ -1,0 +1,10 @@
+# loaded at boot (Arch: modules-load.d); everything else by modalias
+ledtrig-pattern
+cezanne-apu
+scp-cezanne
+hf-manager
+nanohub
+mtk-nanohub
+scp-iio
+# the shim's failed-boot counter (reset once adbd runs, init.cezanne.rc)
+cezanne-bootsel

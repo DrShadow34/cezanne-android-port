@@ -1,0 +1,48 @@
+What is in
+----------
+Google apps (Play Store, Play Services) are included. Calls, SMS, mobile
+data (LTE / 5G NSA), dual SIM, Wi-Fi, hotspot, Bluetooth, GPS, NFC, all
+cameras with the pop-up (64 MP, RAW, 4K video, 60 fps, stabilisation, a
+2x mode), fingerprint (also from the dark screen), face unlock with a
+liveness check, always-on display, 120 Hz, HDR video, USB file transfer
+and tethering, charging with a charge limit. Calls run the microphone
+through noise suppression and echo cancelling. Bokeh, night and HDR
+camera extensions for apps that use Android's extension interface (in
+Open Camera: Settings > Camera API > Camera2).
+
+This is a release ("user") build: SELinux enforcing for every service,
+no root, USB debugging off until you switch it on.
+
+Known gaps
+----------
+- No VoLTE / VoWiFi: calls use 3G / 2G. No MMS.
+- No Widevine and none planned (DRM video stays at low resolution or
+  does not play), no Play Protect certification: banking and payment apps
+  may refuse to run.
+- Camera: the autofocus can miss small subjects and is weak in the dark;
+  the first focus after opening the camera takes a few seconds. Google
+  Camera ports work (tried: LMC 8.4); their photo preview needs Google
+  Photos installed.
+- GPS only (no GLONASS / Galileo), it needs mobile network coverage, and
+  the first fix after installing can take several minutes under open sky.
+- No recovery of our own and no OTA updates: updates are installed like
+  this package (data is erased again unless told otherwise).
+- Face unlock is a convenience: a good video on a good screen may still
+  pass its liveness check.
+- The call noise suppression is new: if the other side hears you badly,
+  say so (it can be switched off).
+
+Please test and report
+----------------------
+- Does it install and boot as described above?
+- An incoming call and an SMS while the phone has been asleep, screen off
+  and unplugged, for ten minutes or more: does it ring / arrive at once?
+- Battery drain over a night, unplugged.
+- Calls both ways (earpiece, speaker, Bluetooth headset), SMS both ways.
+  On speaker: does the other side hear an echo of themselves?
+- Anything that crashes, stutters or sounds wrong.
+
+USB debugging is off. To give logs: Settings > About phone > tap "Build
+number" seven times, then Settings > System > Developer options > USB
+debugging, and run "adb logcat -d > log.txt" (and "adb logcat -b radio -d"
+for call / SIM problems) right after the problem.

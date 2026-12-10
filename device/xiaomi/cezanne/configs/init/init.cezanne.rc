@@ -1,0 +1,284 @@
+import /vendor/etc/init/hw/init.cezanne.usb.rc
+
+on early-init
+    # Arch's modules-load.d set, then the video codecs (the script says why);
+    # the rest comes by modalias (ueventd)
+    exec_background u:r:vendor_modprobe:s0 -- /vendor/bin/sh /vendor/bin/init.cezanne.modules.sh
+
+on fs
+    mount_all /vendor/etc/fstab.cezanne --early
+
+on late-fs
+    mount_all /vendor/etc/fstab.cezanne --late
+    swapon_all /vendor/etc/fstab.cezanne
+    start vendor.cezanne-bcb
+
+# a "bootonce-bootloader" lk left in misc (cezanne-bcb.sh says why)
+service vendor.cezanne-bcb /vendor/bin/cezanne-bcb.sh
+    class core
+    user root
+    oneshot
+    disabled
+
+# Bring-up: Android counts as up once adbd runs. Reset the shim's
+# failed-boot counter (the dev kernel blob boots the rescue system after
+# three boots that never got here) and keep the hardware watchdog fed from
+# now on (watchdog.open_timeout resets a boot that hangs before this).
+on property:init.svc.adbd=running
+    write /sys/module/cezanne_bootsel/parameters/boot_ok 1
+    start watchdogd
+
+# The same once the boot has completed: a release build has no adbd until
+# the user switches USB debugging on, and the watchdog (opened by nobody)
+# would reset the phone 10 minutes after every boot.
+on property:sys.boot_completed=1
+    write /sys/module/cezanne_bootsel/parameters/boot_ok 1
+    start watchdogd
+
+service watchdogd /system/bin/watchdogd 10 20
+    class core
+    user root
+    oneshot
+    disabled
+    seclabel u:r:watchdogd:s0
+
+# Bring-up builds (ro.debuggable=1: WITH_ADB_INSECURE) get Lineage's "Rooted
+# debugging" from the first boot, there is no UI to switch it on yet
+on post-fs-data && property:ro.debuggable=1
+    mkdir /data/adbroot 0700 root root
+    write /data/adbroot/enabled 1
+
+# libperfmgr power HAL: starts applying its hints only once this is set
+on property:sys.boot_completed=1
+    setprop vendor.powerhal.init 1
+
+# The Codec2 service of the video codecs once their modules are in
+on property:vendor.cezanne.modules.ready=1
+    start vendor-cezanne-media-c2
+
+# Wi-Fi + Bluetooth (MediaTek CONNSYS: gen4m, bt_drv_6885): modules, Wi-Fi
+# NVRAM, RF pre-calibration, BT address, before the Wi-Fi HAL powers Wi-Fi on
+# through /dev/wmtWifi and the Bluetooth HAL opens hci0
+service vendor.cezanne-connsys-prep /vendor/bin/init.cezanne.connsys.sh
+    class core
+    user root
+    group root wifi bluetooth
+    oneshot
+    disabled
+
+on boot
+    start vendor.cezanne-connsys-prep
+    # Real-time threads (audio, the compositor, binder's RT calls) ask for
+    # the top frequency at every wake-up by default (uclamp.min 1024): idle
+    # but awake, the A77s sat at 2.6 GHz 45 % of the time, 0 % without
+    # (mean 1654 -> 819 MHz). 0: their own utilisation decides, as on Pixels.
+    write /proc/sys/kernel/sched_util_clamp_min_rt_default 0
+    # cpusets: init.rc gives every set all CPUs and leaves the split to the
+    # device. Background work (background, system-background, restricted)
+    # on the A55s only, as MIUI's init.mt6885.rc and Pixels; foreground and
+    # top-app keep all eight.
+    write /dev/cpuset/background/cpus 0-3
+    write /dev/cpuset/system-background/cpus 0-3
+    write /dev/cpuset/restricted/cpus 0-3
+    # drm_hwcomposer (user system) sets the brightness SurfaceFlinger asks for
+    chown system system /sys/class/backlight/1400e000.dsi.0/brightness
+    chmod 0664 /sys/class/backlight/1400e000.dsi.0/brightness
+    # and the panel's doze (AOD: 0 off, 1 dim, 2 bright)
+    chown system system /sys/bus/mipi-dsi/devices/1400e000.dsi.0/doze
+    chmod 0664 /sys/bus/mipi-dsi/devices/1400e000.dsi.0/doze
+    # panel idle refresh stays at the driver's default: 60 Hz scan after 1 s
+    # without frames, 120 Hz again before the next one (as MIUI and Arch)
+    # flash LEDs (MT6360) in torch mode: the camera HAL (group camera)
+    chown system camera /sys/class/leds/white:flash-1/brightness
+    chown system camera /sys/class/leds/white:flash-2/brightness
+    chmod 0664 /sys/class/leds/white:flash-1/brightness
+    chmod 0664 /sys/class/leds/white:flash-2/brightness
+    # charge limit (LineageOS's charging control HAL)
+    chown system system /sys/class/power_supply/battery/charge_control_start_threshold
+    chown system system /sys/class/power_supply/battery/charge_control_end_threshold
+    chmod 0664 /sys/class/power_supply/battery/charge_control_start_threshold
+    chmod 0664 /sys/class/power_supply/battery/charge_control_end_threshold
+
+# cpufreq missing after a bad probe: mend it or reboot before the HALs start
+# (init.cezanne.cpufreq.sh)
+service vendor.cezanne-cpufreq-check /vendor/bin/init.cezanne.cpufreq.sh
+    class core
+    user root
+    oneshot
+    disabled
+
+# MCUSYS-off idle on a minute after the boot, off for good after a session
+# that ended without a shutdown (init.cezanne.idle.sh); a clean shutdown or
+# reboot removes its marker
+service vendor.cezanne-idle /vendor/bin/init.cezanne.idle.sh
+    class core
+    user root
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start vendor.cezanne-idle
+
+on property:vendor.cezanne.mcusys_on=1
+    write /sys/devices/system/cpu/cpu0/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu1/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu2/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu3/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu4/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu5/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu6/cpuidle/state3/disable 0
+    write /sys/devices/system/cpu/cpu7/cpuidle/state3/disable 0
+
+on shutdown
+    rm /data/vendor/cezanne-boot/mcusys-trial
+
+on post-fs-data
+    mkdir /data/vendor/cezanne-boot 0700 root root
+    # the camera HAL's raw burst store (a recording at the sensor's full rate)
+    mkdir /data/vendor/cezanne-camera 0770 cameraserver camera
+    exec_start vendor.cezanne-cpufreq-check
+
+on post-fs-data
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+    mkdir /data/vendor/haptics 0700 root root
+    mkdir /data/vendor/nfc 0770 nfc nfc
+    # (/data/nfc, the NFC stack's own storage, is the platform init.rc's)
+    start vendor.cezanne-haptics
+
+# Sound card: CS35L41 amp firmware + factory calibration (persist, read-only),
+# speaker and mic routes for the audio HAL's primary module
+service vendor.cezanne-audio /vendor/bin/init.cezanne.audio.sh
+    class core
+    user root
+    group root audio
+    oneshot
+    disabled
+
+on boot
+    start vendor.cezanne-audio
+
+# Charging: TCPC guard + MT6360 charger limits (PD / BC1.2, JEITA), every 5 s,
+# and direct (charge pump) charging / QC 9 V; they share /dev/cezanne-charger.
+# The BQ25970 driver stops the pump 5 s after the last keepalive if
+# cezanne-dcharge dies (init restarts it).
+service vendor.cezanne-charger /vendor/bin/init.cezanne.charger.sh
+    class core
+    user root
+    group root system wakelock
+    disabled
+
+service vendor.cezanne-dcharge /vendor/bin/cezanne-dcharge
+    class core
+    user root
+    disabled
+
+on boot
+    mkdir /dev/cezanne-charger 0700 root root
+    start vendor.cezanne-charger
+    start vendor.cezanne-dcharge
+
+# Sensor hub: factory calibration from nvcfg (read-only), once per boot (the
+# hub keeps it until the SCP restarts)
+service vendor.cezanne-sensor-cal /vendor/bin/cezanne-sensor-cal
+    class core
+    # system: nvcfg's sensor directory and the hub's node are system's
+    user system
+    group system
+    oneshot
+    disabled
+
+on boot
+    start vendor.cezanne-sensor-cal
+
+# Fingerprint: the Microtrust TEE (cezanne_teei, teei_daemon; init.cezanne.
+# tee.sh) once /data is there: its storage is /data/vendor/thh. A hung
+# secure world shows as an RCU stall: reboot instead of hanging (Arch port)
+service vendor.cezanne-tee /vendor/bin/init.cezanne.tee.sh
+    class core
+    user root
+    oneshot
+    disabled
+
+on post-fs-data
+    mkdir /data/vendor/thh 0700 root root
+    mkdir /data/vendor/cezanne-tee 0700 root root
+    mkdir /data/vendor/cezanne-fp 0700 system system
+    write /proc/sys/kernel/panic_on_rcu_stall 1
+    start vendor.cezanne-tee
+
+# AW8697 motor: oscillator trim, measured once and kept in /data/vendor/haptics
+service vendor.cezanne-haptics /vendor/bin/init.cezanne.haptics.sh
+    class core
+    user root
+    oneshot
+    disabled
+
+# the driver logs ~950 lines a minute at its default level
+on property:wlan.driver.status=ok
+    write /proc/net/wlan/dbgLevel 0xFF:0x01
+    write /proc/net/wlan/dbgLevel 0x0b:0x00
+
+# As the Arch port's 69-cezanne-thermal.rules: the big cores' zones on
+# power_allocator (switch-on trip 55 C, control trip, sustainable-power in
+# the DT); with step_wise the A77s sat at 730 MHz under load. The links are
+# thermal_symlinks'.
+on property:vendor.thermal.link_ready=1
+    write /dev/thermal/tz-by-name/cpu-big0-thermal/policy power_allocator
+    write /dev/thermal/tz-by-name/cpu-big1-thermal/policy power_allocator
+    write /dev/thermal/tz-by-name/cpu-big2-thermal/policy power_allocator
+    write /dev/thermal/tz-by-name/cpu-big3-thermal/policy power_allocator
+    # proportional gain below the control trip (95 C, kernel/buildpc-kernel.sh),
+    # mW / C: k_pu (k_po is the one above the trip). The four A77s at 2.6 GHz
+    # take ~3.9 W, sustainable-power is 1.1 W -> full speed up to ~87 C, then
+    # a taper (the default, 90 for this trip pair, cut them back from 65 C)
+    write /dev/thermal/tz-by-name/cpu-big0-thermal/k_pu 360
+    write /dev/thermal/tz-by-name/cpu-big1-thermal/k_pu 360
+    write /dev/thermal/tz-by-name/cpu-big2-thermal/k_pu 360
+    write /dev/thermal/tz-by-name/cpu-big3-thermal/k_pu 360
+
+# Power-off charging: a charger plugged into the phone while it is off. lk
+# boots with androidboot.bootreason=usb, the kernel adds androidboot.mode=
+# charger (kernel/patches 9013), init runs "charger" instead of the normal
+# boot: the health HAL's charger UI (vendor.charger, class charger) and our
+# charging policy. The panel's backlight is 0 until something sets it. The
+# power key reboots into a normal boot (lk loads the modem then); pulling
+# the charger powers off.
+on charger
+    write /sys/class/backlight/1400e000.dsi.0/brightness 400
+    mkdir /dev/cezanne-charger 0700 root root
+    start vendor.cezanne-charger
+    start vendor.cezanne-dcharge
+
+# AOSP's reference RIL daemon comes with the telephony base product and only
+# sleeps here (the radio HAL is radio/)
+on property:init.svc.vendor.ril-daemon=running
+    stop vendor.ril-daemon
+
+# Settings > System > Camera video (CezanneParts): the camcorder profile set by
+# codec and bitrate, see configs/media/gen-profiles.py. MediaProfiles reads
+# media.settings.xml in each process at its first use.
+on property:persist.cezanne.video.codec=*
+    setprop media.settings.xml /vendor/etc/media_profiles_${persist.cezanne.video.codec:-auto}_${persist.cezanne.video.bitrate:-normal}.xml
+
+on property:persist.cezanne.video.bitrate=*
+    setprop media.settings.xml /vendor/etc/media_profiles_${persist.cezanne.video.codec:-auto}_${persist.cezanne.video.bitrate:-normal}.xml
+
+# The firmware partitions our scripts read: Wi-Fi / Bluetooth NVRAM (nvdata),
+# amplifier calibration and the TEE's files (persist), sensor calibration
+# (nvcfg), the modem's NVRAM for its copy at the first boot (nvdata, nvcfg,
+# protect1 / 2). Read-only and without journal replay; by init, the only
+# domain that may mount.
+on post-fs
+    mkdir /mnt/vendor/fw 0755 root root
+    mkdir /mnt/vendor/fw/nvdata 0755 root root
+    mkdir /mnt/vendor/fw/nvcfg 0755 root root
+    mkdir /mnt/vendor/fw/persist 0755 root root
+    mkdir /mnt/vendor/fw/protect1 0755 root root
+    mkdir /mnt/vendor/fw/protect2 0755 root root
+    mount ext4 /dev/block/by-name/nvdata /mnt/vendor/fw/nvdata ro nosuid nodev noexec noload
+    mount ext4 /dev/block/by-name/nvcfg /mnt/vendor/fw/nvcfg ro nosuid nodev noexec noload
+    mount ext4 /dev/block/by-name/persist /mnt/vendor/fw/persist ro nosuid nodev noexec noload
+    mount ext4 /dev/block/by-name/protect1 /mnt/vendor/fw/protect1 ro nosuid nodev noexec noload
+    mount ext4 /dev/block/by-name/protect2 /mnt/vendor/fw/protect2 ro nosuid nodev noexec noload

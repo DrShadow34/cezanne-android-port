@@ -1,0 +1,3 @@
+# the UFS disk's sysfs directories (block device attributes): generic sysfs
+# is not for core domains
+type sysfs_cezanne_block, fs_type, sysfs_type;

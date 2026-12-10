@@ -1,0 +1,100 @@
+Long manual exposures; the sensor mode's timing at configure
+
+The IPA kept the sensor timing of init(): with a second sensor mode (the
+IMX682 at 64 MP, lines twice as long) exposure times were off by that
+factor. IPAConfigInfo carries the sensor info of the configured mode.
+
+A sensor whose exposure control goes beyond its frame length (it stretches
+the frame) gets those long exposures with a manual ExposureTime only (up
+to 32 s); the automatic exposure stays within the frame.
+---
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -10,6 +10,7 @@
+ 
+ struct IPAConfigInfo {
+ 	libcamera.ControlInfoMap sensorControls;
++	libcamera.IPACameraSensorInfo sensorInfo;
+ };
+ 
+ interface IPASoftInterface {
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1682,6 +1682,8 @@
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
++		/* the timing of the sensor mode just set (init() saw another's) */
++		data->sensor_->sensorInfo(&configInfo.sensorInfo);
+ 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo,
+ 					       config->ispTransform());
+ 	}
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -222,11 +222,25 @@
+ 	 * converged exposure, white balance and focus, so that the first
+ 	 * frames of the new session are usable.
+ 	 */
++	if (configInfo.sensorInfo.pixelRate)
++		context_.sensorInfo = configInfo.sensorInfo;
++
++	/*
++	 * A sensor that takes exposures longer than its frame (it stretches
++	 * the frame): those are for manual exposure only, the automatic one
++	 * stays within the frame (less 48 lines, the IMX682's margin).
++	 */
++	int32_t exposureMax = exposureInfo.max().get<int32_t>();
++	const int32_t exposureMaxManual = exposureMax;
++	const int32_t frameLines = context_.sensorInfo.minFrameLength;
++	if (frameLines > 96 && exposureMax >= frameLines)
++		exposureMax = frameLines - 48;
++
+ 	const IPAActiveState previous = context_.activeState;
+ 	const bool keepState =
+ 		previous.agc.valid &&
+ 		context_.configuration.agc.exposureMin == exposureInfo.min().get<int32_t>() &&
+-		context_.configuration.agc.exposureMax == exposureInfo.max().get<int32_t>();
++		context_.configuration.agc.exposureMax == exposureMax;
+ 
+ 	/* Clear the IPA context before the streaming session. */
+ 	context_.configuration = {};
+@@ -237,7 +251,8 @@
+ 	context_.configuration.agc.lineDuration =
+ 		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
+ 	context_.configuration.agc.exposureMin = exposureInfo.min().get<int32_t>();
+-	context_.configuration.agc.exposureMax = exposureInfo.max().get<int32_t>();
++	context_.configuration.agc.exposureMax = exposureMax;
++	context_.configuration.agc.exposureMaxManual = exposureMaxManual;
+ 	if (!context_.configuration.agc.exposureMin) {
+ 		LOG(IPASoft, Warning) << "Minimum exposure is zero, that can't be linear";
+ 		context_.configuration.agc.exposureMin = 1;
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -27,6 +27,7 @@
+ struct IPASessionConfiguration {
+ 	struct {
+ 		int32_t exposureMin, exposureMax;
++		int32_t exposureMaxManual;
+ 		double againMin, againMax, again10, againMinStep;
+ 		utils::Duration lineDuration;
+ 	} agc;
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -86,7 +86,7 @@
+ {
+ 	context.ctrlMap[&controls::ExposureTimeMode] =
+ 		ControlInfo(controls::ExposureTimeModeValues, controls::ExposureTimeModeAuto);
+-	context.ctrlMap[&controls::ExposureTime] = ControlInfo(1, 1000000, 33333);
++	context.ctrlMap[&controls::ExposureTime] = ControlInfo(1, 32000000, 33333);
+ 	context.ctrlMap[&controls::AnalogueGainMode] =
+ 		ControlInfo(controls::AnalogueGainModeValues, controls::AnalogueGainModeAuto);
+ 	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(1.0f, 64.0f, 1.0f);
+@@ -234,7 +234,7 @@
+ 			const double lines = exposureTimeUs_ / agc.lineDuration.get<std::micro>();
+ 			frameContext.sensor.exposure =
+ 				std::clamp(static_cast<int32_t>(std::lround(lines)),
+-					   agc.exposureMin, agc.exposureMax);
++					   agc.exposureMin, agc.exposureMaxManual);
+ 		} else {
+ 			frameContext.sensor.exposure = context.activeState.agc.exposure;
+ 		}

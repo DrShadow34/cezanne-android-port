@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 14:00:00 +0100
+Subject: [PATCH] Manual focus: long press holds the lens, a slider moves it
+
+A long press on the viewfinder switches autofocus off (the lens stays
+where it is: no focus distance in the request) and shows a slider on the
+left that sets LENS_FOCUS_DISTANCE between infinity and the lens' minimum
+focus distance. A tap gives the focus back to the camera. Works while
+recording.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -15,6 +15,8 @@
+ import android.graphics.Rect
+ import android.graphics.drawable.AnimatedVectorDrawable
+ import android.graphics.drawable.ColorDrawable
++import android.hardware.camera2.CameraCharacteristics
++import android.hardware.camera2.CaptureRequest
+ import android.icu.text.DecimalFormat
+ import android.net.Uri
+ import android.os.Build
+@@ -25,6 +27,7 @@
+ import android.provider.MediaStore
+ import android.util.Log
+ import android.view.GestureDetector
++import android.view.HapticFeedbackConstants
+ import android.view.KeyEvent
+ import android.view.MotionEvent
+ import android.view.ViewGroup
+@@ -37,6 +40,7 @@
+ import androidx.activity.enableEdgeToEdge
+ import androidx.activity.viewModels
+ import androidx.appcompat.app.AppCompatActivity
++import androidx.camera.camera2.interop.Camera2CameraInfo
+ import androidx.camera.camera2.interop.CaptureRequestOptions
+ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+ import androidx.camera.core.AspectRatio
+@@ -156,6 +160,7 @@
+     private val countDownView by lazy { findViewById<CountDownView>(R.id.countDownView) }
+     private val effectButton by lazy { findViewById<Button>(R.id.effectButton) }
+     private val exposureLevel by lazy { findViewById<VerticalSlider>(R.id.exposureLevel) }
++    private val focusLevel by lazy { findViewById<VerticalSlider>(R.id.focusLevel) }
+     private val flashButton by lazy { findViewById<ImageButton>(R.id.flashButton) }
+     private val flipCameraButton by lazy { findViewById<ImageButton>(R.id.flipCameraButton) }
+     private val galleryButtonCardView by lazy { findViewById<CardView>(R.id.galleryButtonCardView) }
+@@ -211,6 +216,10 @@
+                 return false
+             }
+ 
++            override fun onLongPress(e: MotionEvent) {
++                enterManualFocus()
++            }
++
+             override fun onFling(
+                 e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float
+             ): Boolean {
+@@ -253,6 +262,14 @@
+     }
+     private var zoomGestureDetectorIsInProgress = false
+ 
++    // Manual focus: a long press on the viewfinder holds the lens where it is
++    // (autofocus off, no focus distance) and shows a slider that sets one
++    // (top: near, bottom: far); a tap gives the focus back to the camera.
++    private var baseCaptureRequestOptions: CaptureRequestOptions? = null
++    private var minimumFocusDistance = 0f
++    private var manualFocus = false
++    private var manualFocusDistance: Float? = null
++
+     private val handler = object : Handler(Looper.getMainLooper()) {
+         override fun handleMessage(msg: Message) {
+             super.handleMessage(msg)
+@@ -460,6 +477,8 @@
+             return@setOnTouchListener gestureDetector.onTouchEvent(event)
+         }
+         viewFinder.setOnClickListener {
++            exitManualFocus()
++
+             // Reset exposure level to 0 EV
+             viewModel.setExposureCompensationLevel(0.5f)
+ 
+@@ -500,6 +519,13 @@
+             "%.1fx".format(viewModel.zoomState.value?.zoomRatio)
+         }
+ 
++        // Manual focus slider
++        focusLevel.onProgressChangedByUser = {
++            manualFocusDistance = it * minimumFocusDistance
++            applyManualFocus()
++        }
++        focusLevel.textFormatter = { "MF" }
++
+         // Set expose level callback & text formatter
+         exposureLevel.onProgressChangedByUser = {
+             viewModel.setExposureCompensationLevel(it)
+@@ -892,6 +918,7 @@
+ 
+                 // Rotate sliders
+                 exposureLevel.screenRotation = screenRotation
++                focusLevel.screenRotation = screenRotation
+                 zoomLevel.screenRotation = screenRotation
+ 
+                 // Rotate info chip
+@@ -1627,8 +1654,17 @@
+ 
+             val camera2Options = cameraConfiguration.camera2Options
+ 
++            minimumFocusDistance = viewModel.cameraController.cameraInfo?.let {
++                Camera2CameraInfo.from(it).getCameraCharacteristic(
++                    CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
++                )
++            } ?: 0f
++            manualFocus = false
++            manualFocusDistance = null
++            focusLevel.isVisible = false
++
+             // Set Camera2 CaptureRequest options
+-            camera2CameraControl.setCaptureRequestOptions(CaptureRequestOptions.Builder()
++            val options = CaptureRequestOptions.Builder()
+                 .setFrameRate(
+                     when (cameraConfiguration) {
+                         is CameraConfiguration.Video -> cameraConfiguration.videoFrameRate
+@@ -1654,7 +1690,8 @@
+                 .setDistortionCorrectionMode(camera2Options.distortionCorrectionMode)
+                 .setHotPixelMode(camera2Options.hotPixelMode)
+                 .build()
+-            )
++            baseCaptureRequestOptions = options
++            camera2CameraControl.setCaptureRequestOptions(options)
+         }
+ 
+         // Restore settings that can be set on the fly
+@@ -1664,6 +1701,47 @@
+         viewModel.setExposureCompensationLevel(0.5f)
+     }
+ 
++    private fun enterManualFocus() {
++        if (minimumFocusDistance <= 0f || baseCaptureRequestOptions == null) {
++            return
++        }
++        if (!manualFocus) {
++            manualFocus = true
++            manualFocusDistance = null
++            focusLevel.progress = 0.5f
++            applyManualFocus()
++        }
++        viewFinder.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
++        handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
++        exposureLevel.isVisible = false
++        focusLevel.isVisible = true
++    }
++
++    private fun exitManualFocus() {
++        focusLevel.isVisible = false
++        if (!manualFocus) {
++            return
++        }
++        manualFocus = false
++        manualFocusDistance = null
++        applyManualFocus()
++    }
++
++    private fun applyManualFocus() {
++        val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: return
++        val base = baseCaptureRequestOptions ?: return
++        val builder = CaptureRequestOptions.Builder.from(base)
++        if (manualFocus) {
++            builder.setCaptureRequestOption(
++                CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF
++            )
++            manualFocusDistance?.let {
++                builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, it)
++            }
++        }
++        camera2CameraControl.setCaptureRequestOptions(builder.build())
++    }
++
+     private fun updateGalleryButton(uri: Uri?, fromCapture: Boolean) {
+         runOnUiThread {
+             val keyguardLocked = keyguardManager.isKeyguardLocked
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -118,6 +118,20 @@
+         app:trackColorGradientEnd="#242424"
+         app:trackColorGradientStart="#8d9299" />
+ 
++    <org.lineageos.aperture.ui.views.VerticalSlider
++        android:id="@+id/focusLevel"
++        android:layout_width="32dp"
++        android:layout_height="250dp"
++        android:layout_marginStart="8dp"
++        android:visibility="gone"
++        app:layout_constraintBottom_toBottomOf="@+id/viewFinder"
++        app:layout_constraintStart_toStartOf="parent"
++        app:layout_constraintTop_toTopOf="@+id/viewFinder"
++        app:thumbColor="@android:color/white"
++        app:thumbTextColor="@android:color/black"
++        app:thumbTextSize="10dp"
++        app:trackColor="#7FCCCCCC" />
++
+     <HorizontalScrollView
+         android:id="@+id/secondaryTopBarLayout"
+         android:layout_width="0dp"

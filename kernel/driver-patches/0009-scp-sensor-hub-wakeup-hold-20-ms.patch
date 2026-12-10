@@ -1,0 +1,35 @@
+Subject: scp: the sensor hub's wakeup hold for wake-up sensor data 20 ms
+
+Every proximity sample held the system awake 250 ms (data_notify): with
+the AOD's proximity read once a minute, 250 ms of every minute awake.
+Android's sensors HAL reads /dev/hf_manager with EPOLLWAKEUP, so the
+system stays awake until it has the event; the hold only has to bridge
+the report itself.
+
+Android-only (android17-cezanne kernel/driver-patches), applied to
+cezanne-linux-port's linux/ tree before the package build.
+
+diff --git a/drivers/scp/sensor/mtk_nanohub.c b/drivers/scp/sensor/mtk_nanohub.c
+--- a/drivers/scp/sensor/mtk_nanohub.c
++++ b/drivers/scp/sensor/mtk_nanohub.c
+@@ -2652,7 +2652,10 @@
+ 	/*
+ 	 * oneshot proximity tiledetect should wakeup source when data action;
+ 	 * a hard wakeup: it also ends an s2idle in progress (the mailbox IRQ
+-	 * stays on during suspend), other sensors' data does not
++	 * stays on during suspend), other sensors' data does not. 20 ms, not
++	 * the BSP's 250: the reader keeps the system awake itself until it has
++	 * the event (Android's sensors HAL: EPOLLWAKEUP on /dev/hf_manager); a
++	 * proximity sample in every AOD minute kept it awake 250 ms longer
+ 	 */
+ 	if (data->flush_action == DATA_ACTION) {
+ 		if (data->sensor_type == ID_PROXIMITY ||
+@@ -2660,7 +2663,7 @@
+ 			sensor_state[id_to_type(data->sensor_type)].rate ==
+ 				SENSOR_RATE_ONESHOT) {
+ 			pm_wakeup_ws_event(device->data_notify_wakeup_src,
+-				250, true);
++				20, true);
+ 		}
+ 	}
+ 	return manager->report(manager, &event);

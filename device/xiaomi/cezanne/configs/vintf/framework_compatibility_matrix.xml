@@ -1,0 +1,21 @@
+<!-- device-specific HALs the framework side may use -->
+<compatibility-matrix version="1.0" type="framework">
+    <!-- the APU's neural networks (device/xiaomi/cezanne/ai) -->
+    <hal format="aidl" optional="true">
+        <name>vendor.cezanne.ai</name>
+        <version>1</version>
+        <interface>
+            <name>IAi</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <!-- NXP's extension next to INfc (hardware/nxp/nfc: android.hardware.nfc2-service.nxp) -->
+    <hal format="aidl" optional="true">
+        <name>vendor.nxp.nxpnfc_aidl</name>
+        <version>1</version>
+        <interface>
+            <name>INxpNfc</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</compatibility-matrix>

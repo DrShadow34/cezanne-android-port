@@ -1,0 +1,17 @@
+// CezanneAi: the APU networks' app-facing service (org.cezanne.ai.IAiService,
+// ../sdk) on the vendor service vendor.cezanne.ai. Platform-signed, system
+// uid (the vendor service takes system callers only).
+android_app {
+    name: "CezanneAi",
+    srcs: ["src/**/*.java"],
+    resource_dirs: ["res"],
+    manifest: "AndroidManifest.xml",
+    certificate: "platform",
+    privileged: true,
+    system_ext_specific: true,
+    platform_apis: true,
+    static_libs: [
+        "cezanne-ai-sdk",
+        "vendor.cezanne.ai-V1-java",
+    ],
+}

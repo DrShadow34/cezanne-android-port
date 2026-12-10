@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 15:00:00 +0100
+Subject: [PATCH] Encoder: H.264 High when the client names no profile
+
+The default profile was the lowest the device lists, Baseline: CAVLC.
+Hardware decoders take about twice the time for such a picture
+(cezanne-vdec decodes CAVLC in its core alone: 43 pictures a second at
+3840x2160, 80 with CABAC), and the camera's 4K recordings at 60 fps
+could not be played. A client that asks for Baseline still gets it.
+---
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+--- a/components/EncodeInterface.cpp	2026-11-19 14:57:03.336035578 +0100
++++ b/components/EncodeInterface.cpp	2026-11-19 14:57:03.336425091 +0100
+@@ -311,6 +311,13 @@
+         outputMime = MEDIA_MIMETYPE_VIDEO_AVC;
+         C2Config::profile_t minProfile = static_cast<C2Config::profile_t>(
+                 *std::min_element(profiles.begin(), profiles.end()));
++        // A client that names no profile (the camera's recorder) gets High where the
++        // device has it: CABAC. Baseline's CAVLC streams cost hardware decoders about
++        // twice the time a picture (cezanne-vdec: 43 pictures a second at 4K against 80).
++        if (std::find(profiles.begin(), profiles.end(), C2Config::PROFILE_AVC_HIGH) !=
++            profiles.end()) {
++            minProfile = C2Config::PROFILE_AVC_HIGH;
++        }
+         addParameter(
+                 DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                         .withDefault(new C2StreamProfileLevelInfo::output(0u, minProfile,

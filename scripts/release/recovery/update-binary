@@ -1,0 +1,84 @@
+#!/sbin/sh
+# LineageOS 24 (Android 17) test build for the Redmi K30 Ultra (cezanne):
+# installer for a custom recovery (OrangeFox, TWRP). Writes boot and super,
+# clears metadata and cache. Userdata is NOT touched: Format Data afterwards.
+# Called by the recovery: update-binary <api> <fd> <zip>
+OUTFD=/proc/self/fd/$2
+ZIP=$3
+SUPER_BYTES=@SUPER_BYTES@
+BOOT_BYTES=@BOOT_BYTES@
+
+ui() { echo "ui_print $1" > "$OUTFD"; echo "ui_print" > "$OUTFD"; }
+abort() { ui " "; ui "ERROR: $1"; ui "Nothing more was written."; exit 1; }
+part() {
+	for d in /dev/block/by-name /dev/block/bootdevice/by-name /dev/block/platform/*/by-name \
+		 /dev/block/platform/*/*/by-name; do
+		[ -e "$d/$1" ] && { readlink -f "$d/$1"; return; }
+	done
+}
+size() { blockdev --getsize64 "$1" 2>/dev/null || cat "/sys/class/block/$(basename "$1")/size" | awk '{print $1 * 512}'; }
+sum() { sha256sum | cut -d' ' -f1; }
+want() { unzip -p "$ZIP" SHA256SUMS | awk -v f="$1" '$2 == f { print $1 }'; }
+
+ui " "
+ui "LineageOS 24 (Android 17) for cezanne, test build"
+ui "@VERSION@"
+ui " "
+
+dev=$(getprop ro.product.device); [ -n "$dev" ] || dev=$(getprop ro.build.product)
+case "$dev" in
+	cezanne*) ;;
+	*) abort "this is not a Redmi K30 Ultra (device: '$dev')" ;;
+esac
+
+BOOT=$(part boot); SUPER=$(part super); META=$(part metadata); CACHE=$(part cache)
+[ -b "$BOOT" ] && [ -b "$SUPER" ] || abort "boot / super partition not found"
+[ "$(size "$SUPER")" = "$SUPER_BYTES" ] || abort "super is $(size "$SUPER") bytes, expected $SUPER_BYTES"
+[ "$(size "$BOOT")" -ge "$BOOT_BYTES" ] || abort "boot is smaller than the image"
+
+ui "Checking the package (a minute) ..."
+[ -n "$(want boot.img)" ] && [ -n "$(want super.img.gz)" ] && [ -n "$(want super.img)" ] || abort "the package has no checksums: copy the zip again"
+[ "$(unzip -p "$ZIP" boot.img | sum)" = "$(want boot.img)" ] || abort "boot.img is damaged: copy the zip again"
+[ "$(unzip -p "$ZIP" super.img.gz | sum)" = "$(want super.img.gz)" ] || abort "super.img.gz is damaged: copy the zip again"
+
+# DRYRUN=1 (a test from a shell): everything up to here, nothing written
+[ -z "$DRYRUN" ] || { ui "Dry run: device, partitions and package are fine."; exit 0; }
+
+# nothing of the old system may be in use while super is rewritten
+for m in /system_root /system /system_ext /product /vendor /odm /mi_ext /metadata /cache; do
+	umount "$m" 2>/dev/null
+	umount -l "$m" 2>/dev/null
+done
+if command -v dmsetup >/dev/null 2>&1; then
+	for n in system system_ext product vendor odm mi_ext; do
+		for s in "" _a _b -cow _a-cow; do dmsetup remove "$n$s" 2>/dev/null; done
+	done
+fi
+
+ui "Writing boot ..."
+unzip -p "$ZIP" boot.img | dd of="$BOOT" bs=1048576 2>/dev/null || abort "writing boot failed"
+
+ui "Writing super (several minutes) ..."
+unzip -p "$ZIP" super.img.gz | gzip -dc | dd of="$SUPER" bs=4194304 2>/dev/null
+sync
+
+ui "Checking what was written ..."
+[ "$(dd if="$BOOT" bs=1048576 count=$((BOOT_BYTES / 1048576)) 2>/dev/null | sum)" = "$(want boot.img)" ] ||
+	abort "boot reads back wrong. Do NOT reboot: install the zip again"
+[ "$(dd if="$SUPER" bs=4194304 2>/dev/null | sum)" = "$(want super.img)" ] ||
+	abort "super reads back wrong. Do NOT reboot: install the zip again"
+
+ui "Clearing metadata and cache ..."
+[ -b "$META" ] && dd if=/dev/zero of="$META" bs=1048576 2>/dev/null
+[ -b "$CACHE" ] && dd if=/dev/zero of="$CACHE" bs=1048576 count=16 2>/dev/null
+sync
+
+ui " "
+ui "Installed."
+ui " "
+ui "NOW, BEFORE REBOOTING:"
+ui "  Wipe > Format Data > type yes"
+ui "The old data cannot be read by this system:"
+ui "without Format Data the phone will not start."
+ui " "
+exit 0

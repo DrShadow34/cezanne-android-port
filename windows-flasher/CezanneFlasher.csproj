@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Windows app: .NET Framework 4.7.2 is part of Windows 10 (1803+) and 11,
+       so the exe runs without installing anything. Builds on Linux too
+       (reference assemblies from NuGet). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>CezanneFlasher</AssemblyName>
+    <RootNamespace>CezanneFlasher</RootNamespace>
+    <ApplicationManifest>src/App/app.manifest</ApplicationManifest>
+    <Version>1.2.1</Version>
+    <Product>Cezanne Flasher</Product>
+    <Description>Flashes a recovery, LineageOS or stock MIUI onto the Redmi K30 Ultra (cezanne)</Description>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/Core/*.cs" />
+    <Compile Include="src/App/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Management" />
+  </ItemGroup>
+</Project>

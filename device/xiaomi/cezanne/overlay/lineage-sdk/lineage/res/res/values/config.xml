@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- RGB notification LED (1) + RGB battery LED (2) + pulsating (8) +
+         adjustable notification LED brightness (32) + battery LED (64) +
+         adjustable battery LED brightness (128): one AW2015 RGB LED -->
+    <integer name="config_deviceLightCapabilities">235</integer>
+
+    <!-- Outdoor mode (LiveDisplay, sunlight enhancement = panel HBM): on above
+         1000 lux, MIUI's sunlight threshold (threashold_sunlight_brightness),
+         off below 700 as the Arch port's sunlight-boost; Lineage's default is
+         12000, which the front light sensor behind the panel hardly reaches
+         (~5000 lux under a torch) -->
+    <integer name="config_outdoorAmbientLux">1000</integer>
+    <integer name="config_outdoorAmbientLuxHysteresis">300</integer>
+</resources>

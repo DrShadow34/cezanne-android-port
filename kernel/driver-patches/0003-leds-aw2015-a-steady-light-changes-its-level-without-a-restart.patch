@@ -1,0 +1,114 @@
+Subject: leds-aw2015: a steady light changes its level without a restart
+
+Every brightness write stopped the outputs and programmed the chip again:
+a fade in steps of the brightness (Android's lights HAL, the pop-up
+camera's lights coming up with the camera) blinked at every step. While a
+light is on without a pattern, a new level or colour is the three LED
+currents, the PWM duties and the enable mask only.
+
+A steady light is also dimmed by current and PWM duty together (each the
+square root of the level): with the current alone the lowest level was
+one full current step, 25 uA at IMAX 6.375 mA, and a fade started visibly
+lit.
+
+Android-only (android17-cezanne kernel/driver-patches), applied to
+cezanne-linux-port's linux/ tree before the package build.
+---
+diff --color -urp a/drivers/leds/leds-aw2015.c b/drivers/leds/leds-aw2015.c
+--- a/drivers/leds/leds-aw2015.c	2026-11-16 20:46:37.890851694 +0100
++++ b/drivers/leds/leds-aw2015.c	2026-11-16 21:04:04.551993610 +0100
+@@ -14,6 +14,8 @@
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/led-class-multicolor.h>
++#include <linux/math.h>
++#include <linux/minmax.h>
+ #include <linux/leds.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -63,6 +65,7 @@ struct aw2015 {
+ 	u8 iled_max;	/* ILED value at full brightness */
+ 	/* hardware pattern (blink / breathing) running, 4-bit time codes */
+ 	bool pattern;
++	bool steady;	/* lit without a pattern: a new level is new currents only */
+ 	u8 rise, hold, fall, off;
+ };
+ 
+@@ -86,6 +89,7 @@ static int aw2015_idle(struct aw2015 *ch
+ {
+ 	int ret;
+ 
++	chip->steady = false;
+ 	ret = regmap_write(chip->regmap, AW2015_LEDEN, 0);
+ 	if (!ret)
+ 		ret = regmap_write(chip->regmap, AW2015_LEDCTR, 0);
+@@ -99,21 +103,47 @@ static int aw2015_idle(struct aw2015 *ch
+ static int aw2015_update(struct aw2015 *chip, unsigned int brightness)
+ {
+ 	struct regmap *map = chip->regmap;
+-	u8 iled[AW2015_CHANNELS], en = 0;
++	unsigned int max = chip->mc.led_cdev.max_brightness;
++	u8 iled[AW2015_CHANNELS], en = 0, pwm = 0xff;
+ 	int i, ret;
+ 
+-	led_mc_calc_color_components(&chip->mc, brightness);
++	/*
++	 * A steady light is dimmed by the current and the PWM duty together,
++	 * each the square root of the level: with the current alone the lowest
++	 * level was a full current step (25 uA at IMAX 6.375 mA, plainly lit),
++	 * and a fade could not start from dark. A pattern keeps the full duty.
++	 */
++	if (!chip->pattern && brightness)
++		pwm = max(1U, int_sqrt(min(brightness, max) * 255 * 255 / max));
++	led_mc_calc_color_components(&chip->mc, chip->pattern ? brightness : max);
+ 	for (i = 0; i < AW2015_CHANNELS; i++) {
+ 		struct mc_subled *s = &chip->subleds[i];
++		unsigned int full = DIV_ROUND_UP(s->brightness * chip->iled_max, max);
+ 
+-		iled[s->channel] = DIV_ROUND_UP(s->brightness * chip->iled_max,
+-						chip->mc.led_cdev.max_brightness);
++		if (!chip->pattern)
++			full = min(full, DIV_ROUND_UP(full * brightness * 255, pwm * max));
++		iled[s->channel] = full;
+ 		if (iled[s->channel])
+ 			en |= BIT(s->channel);
+ 	}
+ 	if (!en)
+ 		return aw2015_idle(chip);
+ 
++	/*
++	 * A steady light at another level or colour: the currents, without
++	 * the restart below (a fade in steps of the brightness blinked at
++	 * every step).
++	 */
++	if (chip->steady && !chip->pattern) {
++		ret = 0;
++		for (i = 0; i < AW2015_CHANNELS && !ret; i++) {
++			ret = regmap_write(map, AW2015_ILED(i), iled[i]);
++			ret = ret ?: regmap_write(map, AW2015_PWM(i), pwm);
++		}
++		return ret ?: regmap_write(map, AW2015_LEDEN, en);
++	}
++	chip->steady = false;
++
+ 	ret = regmap_write(map, AW2015_GCR, AW2015_GCR_CHIPEN | AW2015_GCR_CHGDIS);
+ 	if (ret)
+ 		return ret;
+@@ -126,7 +156,7 @@ static int aw2015_update(struct aw2015 *
+ 		ret = regmap_write(map, AW2015_LCFG(i),
+ 				   chip->pattern ? AW2015_LCFG_PATTERN : 0);
+ 		ret = ret ?: regmap_write(map, AW2015_ILED(i), iled[i]);
+-		ret = ret ?: regmap_write(map, AW2015_PWM(i), 0xff);
++		ret = ret ?: regmap_write(map, AW2015_PWM(i), pwm);
+ 		if (ret || !chip->pattern)
+ 			continue;
+ 		ret = regmap_write(map, AW2015_PAT_T1(i), chip->rise << 4 | chip->hold);
+@@ -137,6 +167,8 @@ static int aw2015_update(struct aw2015 *
+ 	ret = ret ?: regmap_write(map, AW2015_LEDCTR,
+ 				  chip->pattern ? AW2015_LEDCTR_SYNC : 0);
+ 	ret = ret ?: regmap_write(map, AW2015_LEDEN, en);
++	if (!ret && !chip->pattern)
++		chip->steady = true;
+ 	if (ret || !chip->pattern)
+ 		return ret;
+ 	/* in sync (true-colour) mode, channel 1's run bit starts all of them */

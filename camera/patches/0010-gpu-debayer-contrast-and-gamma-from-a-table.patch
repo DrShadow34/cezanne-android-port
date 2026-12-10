@@ -1,0 +1,186 @@
+gpu debayer: contrast and gamma from a table; the GPU's time on request
+
+Two pow() a channel for the contrast curve and one for gamma were a fifth
+of the fragment shader's time: 11.1 ms of GPU for a 3844x2162 frame (Mali
+G77 at 836 MHz), 9.0 with a 1024-entry table over the square root of the
+value (8-bit output; linear filtering), made again when a parameter
+changes. With that the 60 fps mode's frames all fit through the ISP at
+3840x2160.
+
+LIBCAMERA_DEBAYER_GPU_TIME=1 logs the GPU's own time a frame (draw to
+finish, the mean of 120 frames): the benchmark's figure has the CPU
+statistics of every other frame in it.
+---
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index 472aaf50..b2f8b8b0 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -27,8 +27,9 @@ varying vec4            xCoord;
+ uniform vec3            awb;
+ uniform mat3            ccm;
+ uniform vec3            blacklevel;
+-uniform float           gamma;
+-uniform float           contrastExp;
++/** contrast and gamma as a table over sqrt(value): see DebayerEGL */
++uniform sampler2D       tone_tex;
++uniform vec2            tone_scale;
+ uniform vec2            tex_step;
+ uniform vec2            tex_size;
+ uniform vec2            tex_bayer_first_red;
+@@ -46,14 +47,6 @@ uniform float           lsc_enable;
+ uniform sampler2D       lsc_tex;
+ uniform vec2            lsc_size;
+ 
+-float apply_contrast(float value)
+-{
+-    // Apply simple S-curve
+-    if (value < 0.5)
+-        return 0.5 * pow(value / 0.5, contrastExp);
+-    else
+-        return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
+-}
+ 
+ #if defined(RAW10P)
+ #define pixel(p) p.r / 4.0 + p.g * 64.0
+@@ -241,12 +234,11 @@ void main(void) {
+      * Contrast
+      */
+     rgb = clamp(rgb, 0.0, 1.0);
+-    rgb.r = apply_contrast(rgb.r);
+-    rgb.g = apply_contrast(rgb.g);
+-    rgb.b = apply_contrast(rgb.b);
+-
+-    /* Apply gamma after colour correction */
+-    rgb = pow(rgb, vec3(gamma));
++    /* ... and gamma, both from the table: two pow() a channel took a fifth of the frame's time */
++    vec3 t = sqrt(rgb) * tone_scale.x + tone_scale.y;
++    rgb = vec3(texture2D(tone_tex, vec2(t.r, 0.5)).r,
++               texture2D(tone_tex, vec2(t.g, 0.5)).r,
++               texture2D(tone_tex, vec2(t.b, 0.5)).r);
+ 
+ #if defined (SWAP_BLUE)
+     gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 151d81b0..d0d0c73b 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -141,6 +141,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	distortionRadiusUniform_ = glGetUniformLocation(programId_, "dist_radius");
+ 	lscEnableUniform_ = glGetUniformLocation(programId_, "lsc_enable");
+ 	lscTextureUniform_ = glGetUniformLocation(programId_, "lsc_tex");
++	toneTextureUniform_ = glGetUniformLocation(programId_, "tone_tex");
++	toneScaleUniform_ = glGetUniformLocation(programId_, "tone_scale");
+ 	lscSizeUniform_ = glGetUniformLocation(programId_, "lsc_size");
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+@@ -593,6 +595,47 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * Contrast
+ 	 */
+ 	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
++
++	/*
++	 * The unpacked shader takes contrast and gamma from a table instead
++	 * (the output is 8 bits): kToneSize entries over the square root of
++	 * the value, which puts the table's resolution where gamma is steep,
++	 * linear filtering between them; made again when a parameter changes.
++	 */
++	if (toneTextureUniform_ >= 0) {
++		constexpr unsigned int kToneSize = 1024;
++
++		glActiveTexture(GL_TEXTURE4);
++		if (!toneTexture_) {
++			glGenTextures(1, &toneTexture_);
++			glBindTexture(GL_TEXTURE_2D, toneTexture_);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++			toneGamma_ = -1.0f;
++		}
++		glBindTexture(GL_TEXTURE_2D, toneTexture_);
++		if (params.gamma != toneGamma_ || params.contrastExp != toneContrastExp_) {
++			std::vector<uint8_t> table(kToneSize);
++			for (unsigned int i = 0; i < kToneSize; i++) {
++				float v = static_cast<float>(i) / (kToneSize - 1);
++				v *= v;
++				v = v < 0.5f ? 0.5f * std::pow(v / 0.5f, params.contrastExp)
++					     : 1.0f - 0.5f * std::pow((1.0f - v) / 0.5f, params.contrastExp);
++				v = std::pow(v, params.gamma);
++				table[i] = static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
++			}
++			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++			glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, kToneSize, 1, 0,
++				     GL_LUMINANCE, GL_UNSIGNED_BYTE, table.data());
++			toneGamma_ = params.gamma;
++			toneContrastExp_ = params.contrastExp;
++		}
++		glUniform1i(toneTextureUniform_, 4);
++		glUniform2f(toneScaleUniform_, (kToneSize - 1.0f) / kToneSize, 0.5f / kToneSize);
++		glActiveTexture(GL_TEXTURE0);
++	}
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+ 
+ 	return;
+@@ -730,9 +773,32 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
+ 
+-	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
+-		LOG(Debayer, Error) << "debayerGPU failed";
+-		goto error;
++	{
++		/*
++		 * LIBCAMERA_DEBAYER_GPU_TIME=1: the GPU's own time for a
++		 * frame (draw to finish, before the statistics), the mean
++		 * of every 120 frames in the log. It finishes each frame
++		 * early: for measuring only.
++		 */
++		static const bool gpuTime = utils::secure_getenv("LIBCAMERA_DEBAYER_GPU_TIME");
++		timespec t0 = {}, t1 = {};
++
++		if (gpuTime)
++			clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
++		if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
++			LOG(Debayer, Error) << "debayerGPU failed";
++			goto error;
++		}
++		if (gpuTime) {
++			egl_.syncOutput();
++			clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
++			gpuTimeNs_ += (t1.tv_sec - t0.tv_sec) * 1000000000LL + t1.tv_nsec - t0.tv_nsec;
++			if (++gpuTimeFrames_ == 120) {
++				LOG(Debayer, Info) << "GPU " << gpuTimeNs_ / 120000 << " us/frame";
++				gpuTimeNs_ = 0;
++				gpuTimeFrames_ = 0;
++			}
++		}
+ 	}
+ 
+ 	metadata.planes()[0].bytesused = output->planes()[0].length;
+@@ -804,6 +870,7 @@ void DebayerEGL::stop()
+ 	 */
+ 	lscTexture_ = 0;
+ 	lscTexels_.clear();
++	toneTexture_ = 0;
+ 	egl_.destroyContext();
+ }
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 4136e823..0a8f3cd6 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -108,6 +108,14 @@ private:
+ 	GLint lscSizeUniform_;
+ 	/* lens shading grid texture and what it holds */
+ 	GLuint lscTexture_ = 0;
++	/* contrast + gamma as a table (bayer_unpacked.frag) */
++	GLint toneTextureUniform_;
++	GLint toneScaleUniform_;
++	GLuint toneTexture_ = 0;
++	float toneGamma_ = -1.0f;
++	float toneContrastExp_ = -1.0f;
++	int64_t gpuTimeNs_ = 0;
++	unsigned int gpuTimeFrames_ = 0;
+ 	std::vector<uint8_t> lscTexels_;
+ 
+ 	GLint textureUniformBayerDataIn_;

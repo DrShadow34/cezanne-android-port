@@ -1,0 +1,70 @@
+Subject: scp: the sensor hub wakes the system for wake-up sensors
+
+The mailbox IRQs were disabled for system suspend like any other, so a
+proximity or one-shot sensor event during s2idle waited until something
+else woke the phone (on Android: Wi-Fi), and nanohub's wakeup event for
+them (__pm_wakeup_event) does not end an s2idle in progress. Keep the
+mailbox IRQs on (IRQF_NO_SUSPEND: the CPU handles the message and idles
+again) and make that wakeup a hard one (pm_wakeup_ws_event(.., true) ->
+pm_system_wakeup). Other sensors' data still never resumes the system.
+
+Android-only (android17-cezanne kernel/driver-patches), applied to
+cezanne-linux-port's linux/ tree before the package build.
+
+diff --git a/drivers/scp/mtk-mbox.c b/drivers/scp/mtk-mbox.c
+index 5e5a85e..4a98657 100644
+--- a/drivers/scp/mtk-mbox.c
++++ b/drivers/scp/mtk-mbox.c
+@@ -662,8 +662,13 @@ int mtk_smem_init(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
+ 		goto smem_fail;
+ 	}
+ 
+-	ret = request_irq(minfo->irq_num, mtk_mbox_isr,	IRQF_TRIGGER_NONE,
+-		"MBOX_ISR", (void *) minfo);
++	/*
++	 * Not disabled for system suspend: the SCP's messages are handled in
++	 * s2idle too (the CPU only wakes up briefly); the sensor hub resumes
++	 * the system for wake-up sensors only (mtk_nanohub).
++	 */
++	ret = request_irq(minfo->irq_num, mtk_mbox_isr,
++		IRQF_TRIGGER_NONE | IRQF_NO_SUSPEND, "MBOX_ISR", (void *) minfo);
+ 	if (ret) {
+ 		pr_err("MBOX %d request irq Failed\n", mbox);
+ 		goto smem_fail;
+@@ -751,8 +756,10 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
+ 		minfo->mbdev = mbdev;
+ 		spin_lock_init(&minfo->mbox_lock);
+ 
++		/* not disabled for system suspend, as above */
+ 		ret = request_irq(minfo->irq_num, mtk_mbox_isr,
+-				IRQF_TRIGGER_NONE, "MBOX_ISR", (void *) minfo);
++				IRQF_TRIGGER_NONE | IRQF_NO_SUSPEND, "MBOX_ISR",
++				(void *) minfo);
+ 		if (ret) {
+ 			pr_err("MBOX %d request irq Failed\n", mbox);
+ 			goto mtk_mbox_probe_fail;
+diff --git a/drivers/scp/sensor/mtk_nanohub.c b/drivers/scp/sensor/mtk_nanohub.c
+index 82cdf3e..710430b 100644
+--- a/drivers/scp/sensor/mtk_nanohub.c
++++ b/drivers/scp/sensor/mtk_nanohub.c
+@@ -2650,15 +2650,17 @@ static int mtk_nanohub_report_to_manager(struct data_unit_t *data)
+ 		event.word[5] = data->data[5];
+ 	}
+ 	/*
+-	 * oneshot proximity tiledetect should wakeup source when data action
++	 * oneshot proximity tiledetect should wakeup source when data action;
++	 * a hard wakeup: it also ends an s2idle in progress (the mailbox IRQ
++	 * stays on during suspend), other sensors' data does not
+ 	 */
+ 	if (data->flush_action == DATA_ACTION) {
+ 		if (data->sensor_type == ID_PROXIMITY ||
+ 			data->sensor_type == ID_TILT_DETECTOR ||
+ 			sensor_state[id_to_type(data->sensor_type)].rate ==
+ 				SENSOR_RATE_ONESHOT) {
+-			__pm_wakeup_event(device->data_notify_wakeup_src,
+-				250);
++			pm_wakeup_ws_event(device->data_notify_wakeup_src,
++				250, true);
+ 		}
+ 	}
+ 	return manager->report(manager, &event);

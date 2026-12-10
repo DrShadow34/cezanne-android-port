@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 17:50:00 +0100
+Subject: [PATCH] MediaProfiles: read again when media.settings.xml changes
+
+The camcorder profiles are read once, in the zygote, and every app has
+that instance: a setting that points media.settings.xml at another
+profile set (codec, bitrate) took effect at the next boot only. The
+instance is made again when the property no longer names the file it was
+read from.
+---
+diff --git a/media/libmedia/MediaProfiles.cpp b/media/libmedia/MediaProfiles.cpp
+--- a/media/libmedia/MediaProfiles.cpp
++++ b/media/libmedia/MediaProfiles.cpp
+@@ -984,9 +984,20 @@
+ {
+     ALOGV("getInstance");
+     Mutex::Autolock lock(sLock);
++    /*
++     * The file media.settings.xml names may change while the system runs (a
++     * setting choosing between camcorder profile sets), and the instance made
++     * in the zygote is every app's: made again when the property differs from
++     * what this one was read for. The old instance stays, for whoever holds
++     * something it gave out.
++     */
++    static char sLoadedFor[PROPERTY_VALUE_MAX];
++    char value[PROPERTY_VALUE_MAX];
++    if (property_get("media.settings.xml", value, NULL) <= 0) value[0] = 0;
++    if (sIsInitialized && strcmp(value, sLoadedFor)) sIsInitialized = false;
+     if (!sIsInitialized) {
+-        char value[PROPERTY_VALUE_MAX];
+-        if (property_get("media.settings.xml", value, NULL) <= 0) {
++        strlcpy(sLoadedFor, value, sizeof(sLoadedFor));
++        if (value[0] == 0) {
+             const char* xmlFile = nullptr;
+             for (auto const& f : getXmlPaths()) {
+                 if (checkXmlFile(f)) {

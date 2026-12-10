@@ -1,0 +1,22 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] cpuidle: dt_idle_states - cezanne,start-off registers a state disabled
+
+An idle state node with cezanne,start-off is registered disabled
+(CPUIDLE_FLAG_OFF): it is used only after "0" is written to its
+cpuidle stateN/disable of every CPU. For MCUSYS-off, which hung the SoC
+at its first entry before MCUPM was armed (port patch 0045): tested
+from sysfs, a hang costs one watchdog reset into a boot without it.
+
+Android-only (android17-cezanne kernel/patches).
+---
+--- a/drivers/cpuidle/dt_idle_states.c	2026-11-24 19:57:23.686990744 +0100
++++ b/drivers/cpuidle/dt_idle_states.c	2026-11-24 19:57:23.688043923 +0100
+@@ -79,6 +79,8 @@
+ 	idle_state->flags = CPUIDLE_FLAG_RCU_IDLE;
+ 	if (of_property_read_bool(state_node, "local-timer-stop"))
+ 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
++	if (of_property_read_bool(state_node, "cezanne,start-off"))
++		idle_state->flags |= CPUIDLE_FLAG_OFF;
+ 	/*
+ 	 * TODO:
+ 	 *	replace with kstrdup and pointer assignment when name

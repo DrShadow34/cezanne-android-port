@@ -1,0 +1,20 @@
+The system dma-buf heap opened read-only where read-write is refused
+
+Android gives /dev/dma_heap/system mode 0444: as the codec service (user
+mediacodec) the O_RDWR open failed and every surface became a panfrost
+buffer, whose CPU mapping is write-combined. Reading the decoded pictures
+back from that took most of the decoder thread's time (a 1080p stream at
+120 fps played at 9 pictures a second; as root, with the heap, at 118).
+The allocation ioctl needs no write access.
+---
+--- a/src/driver.c
++++ b/src/driver.c
+@@ -404,6 +404,8 @@
+ 	if ((ctx->display_type & VA_DISPLAY_MAJOR_MASK) == VA_DISPLAY_DRM && ctx->drm_state)
+ 		d->drm_fd = ((struct drm_state *)ctx->drm_state)->fd;
+ 	d->heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
++	if (d->heap_fd < 0)
++		d->heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+ 	if (d->heap_fd < 0 && d->drm_fd < 0) {
+ 		cvd_log("no /dev/dma_heap/system and no DRM display for surface memory\n");
+ 		if (d->video_fd >= 0)

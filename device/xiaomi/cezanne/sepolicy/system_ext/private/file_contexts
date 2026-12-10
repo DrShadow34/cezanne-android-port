@@ -1,0 +1,4 @@
+# AOSP's example vendor parameter parser of the AIDL audio HAL (system_ext)
+/system_ext/bin/hw/android\.hardware\.audio\.parameter_parser\.example_service   u:object_r:audio_param_parser_example_exec:s0
+# tester builds' debug collector (tester/)
+/system_ext/bin/cezanne-debug\.sh                                       u:object_r:cezanne_debug_exec:s0

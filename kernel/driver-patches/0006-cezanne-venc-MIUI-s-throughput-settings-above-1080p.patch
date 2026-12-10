@@ -1,0 +1,105 @@
+Subject: cezanne-venc: MIUI's throughput settings for large and fast streams
+
+The motion-search settings were the ones captured from MIUI at 1080p and
+below, used for every size: 3840x2160 ran at 52 frames a second in HEVC
+and 36 in H.264 (both cores, 624 MHz), which is what kept 4K at 60 from
+being recorded as it comes. libvcodecdrv chooses them by size and rate
+(HEVC_ThroughputSetting, H264_ThroughputSetting / VENC_GetConfigMode):
+
+- HEVC above 1080p: search range 80 x 32, speed level 7 (+038 [12:10]),
+  the cores 7 CTU rows apart: 110 frames a second at 3840x2160, luma PSNR
+  48.1 dB against 48.8 (testsrc2, 40 Mbit/s).
+- H.264 High with CABAC beyond 1080p30's macroblock rate (its level 3):
+  +008 bit 0 off, +00c 0x6c0f8000: 49 frames a second at 3840x2160, PSNR
+  as before (49.5 dB). Its levels 4 / 5 are not used: one more frame a
+  second for 1.2 dB, and level 4 as read from the code times out.
+---
+diff -ur a/drivers/cezanne-venc/venc_h264.c b/drivers/cezanne-venc/venc_h264.c
+--- a/drivers/cezanne-venc/venc_h264.c
++++ b/drivers/cezanne-venc/venc_h264.c
+@@ -465,6 +465,7 @@
+ 	u32 mb_w = DIV_ROUND_UP(ctx->crop.width, 16), mb_h = DIV_ROUND_UP(ctx->crop.height, 16);
+ 	u32 pitch = ctx->src.plane_fmt[0].bytesperline, cpitch, gop = ctx->c_gop->val;
+ 	u32 profile = venc_profile_idc(ctx), lo = venc_rec_lo(mb_w), qpi, qpp, type;
++	bool fast;
+ 	struct venc_buf *cur = &ctx->rec[ctx->frame & 1], *ref = &ctx->rec[~ctx->frame & 1];
+ 	/* imported buffers may start their planes at an offset (data_offset) */
+ 	dma_addr_t y = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0) +
+@@ -525,12 +526,20 @@
+ 	if (!gop || gop > 0x3fff)
+ 		gop = 0x3fff;
+ 
++	/*
++	 * MIUI's H264_ThroughputSetting: beyond the macroblock rate of 1080p
++	 * at 30 a second (its level 3; High with CABAC only here) +008 bit 0
++	 * off and other mode-decision fields in +00c. 3840x2160: 49 frames a
++	 * second instead of 36, the PSNR unchanged. Its levels 4 / 5 (+030
++	 * |= 2, +1204 = 1, +00c 0x60878000) gave 51 and 1.2 dB less: not used.
++	 */
++	fast = venc_cabac(ctx) && ((u64)mb_w * mb_h * venc_fps_q8(ctx)) >> 8 > 120 * 68 * 30;
+ 	/* sequence level, every frame (the reset clears it) */
+ 	venc_w(core, VENC_SW_HRST_N, 0);
+ 	venc_w(core, VENC_SW_HRST_N, 1);
+ 	venc_w(core, VENC_GOP_QPI, qpi << 26 | gop << 14 | gop);
+-	venc_w(core, VENC_QPP, 0x026e03af | 24 << 26 | qpp << 10);
+-	venc_w(core, VENC_SEQ_FLAGS, 0x102f8000 | (u32)venc_cabac(ctx) << 31);
++	venc_w(core, VENC_QPP, (fast ? 0x026e03ae : 0x026e03af) | 24 << 26 | qpp << 10);
++	venc_w(core, VENC_SEQ_FLAGS, fast ? 0x6c0f8000 : 0x102f8000 | (u32)venc_cabac(ctx) << 31);
+ 	venc_w(core, VENC_MB_SIZE, mb_h << 16 | mb_w);
+ 	/* padding to whole macroblocks: rows [4:0], columns [9:5] */
+ 	venc_w(core, VENC_PITCH_FMT, (mb_h * 16 - ctx->crop.height) |
+diff -ur a/drivers/cezanne-venc/venc_hevc.c b/drivers/cezanne-venc/venc_hevc.c
+--- a/drivers/cezanne-venc/venc_hevc.c
++++ b/drivers/cezanne-venc/venc_hevc.c
+@@ -265,6 +265,13 @@
+ 	u32 pitch = ctx->src.plane_fmt[0].bytesperline, cpitch, period = ctx->c_gop->val;
+ 	u32 lo = venc_rec_lo(mb_w), qpi, qpp, type, mvp;
+ 	bool large = venc_hevc_large(mb_w, mb_h);
++	/*
++	 * Above 1080p MIUI (HEVC_ThroughputSetting) searches 80 x 32 at speed
++	 * level 7 (+038 [12:10]; 0 up to 720p, 2 at 1080p) and the cores follow
++	 * each other at 7 CTU rows: 3840x2160 at 107 frames a second instead
++	 * of 52, 0.7 dB of luma less at the same bitrate.
++	 */
++	bool huge = mb_w * mb_h > 120 * 68;
+ 	struct venc_buf *cur = &ctx->rec[ctx->frame & 1], *ref = &ctx->rec[~ctx->frame & 1];
+ 	dma_addr_t y = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0) +
+ 		       src->vb2_buf.planes[0].data_offset, c, cr = 0;
+@@ -329,7 +336,7 @@
+ 	 * reference), << 4 | 10 as for H.264
+ 	 */
+ 	if (d->ncores > 1) {
+-		venc_w(core, VENC_CORE_DIST, 8 << 4 | 10);
++		venc_w(core, VENC_CORE_DIST, (huge ? 7 : 8) << 4 | 10);
+ 		venc_w(core, VENC_CORE_CNT, (d->ncores - 1) << 16);
+ 		venc_w(core, VENC_CORE_ID, 0);
+ 	} else {
+@@ -337,8 +344,8 @@
+ 		venc_w(core, VENC_CORE_CNT, 0);
+ 	}
+ 	venc_w(core, VENC_GOP_QPI, qpi << 26 | period << 14 | period);
+-	venc_w(core, VENC_QPP, qpp << 10 | (large ? 0 : 0x3a0));
+-	venc_w(core, 0x11b4, large ? 0x503a0 : 0x3a0);
++	venc_w(core, VENC_QPP, qpp << 10 | (huge ? 0x2a0 : large ? 0 : 0x3a0));
++	venc_w(core, 0x11b4, large && !huge ? 0x503a0 : 0x3a0);
+ 	venc_w(core, VENC_SEQ_FLAGS, 0);
+ 	venc_w(core, 0x020, 0x200100ff);
+ 	venc_w(core, VENC_MB_SIZE, mb_h << 16 | mb_w);
+@@ -354,7 +361,7 @@
+ 	venc_w(core, VENC_RGB_PITCH, fmt->rgb ? ctx->src.plane_fmt[0].bytesperline : 0);
+ 	venc_w(core, VENC_RGB_CSC, fmt->rgb ? VENC_CSC_709 | VENC_CSC_LIMITED : 0);
+ 	venc_w(core, VENC_PROFILE, 0x4c800000);
+-	venc_w(core, 0x038, large ? 0x2923 : 0x2123);
++	venc_w(core, 0x038, huge ? 0x3d23 : large ? 0x2923 : 0x2123);
+ 	venc_w(core, 0x128, 0);
+ 	venc_w(core, VENC_RC_EN, 0);
+ 	venc_w(core, VENC_RC_FPS, 0);
+@@ -392,7 +399,7 @@
+ 	venc_w(core, 0x020, 0x200100ff);
+ 	venc_w(core, 0x1244, mvp);
+ 	venc_w(core, 0x1248, mvp);
+-	venc_w(core, 0x038, large ? 0x29bb : 0x21bb);
++	venc_w(core, 0x038, huge ? 0x3dbb : large ? 0x29bb : 0x21bb);
+ 	venc_w(core, 0x0e4, 0);
+ 	venc_w(core, 0x1250, 0);
+ 	venc_w(core, 0x11c8, 0);

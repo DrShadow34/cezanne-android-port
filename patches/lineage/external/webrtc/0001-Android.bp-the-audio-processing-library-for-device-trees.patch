@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:00:00 +0100
+Subject: [PATCH] Android.bp: the audio processing library for device trees
+
+A device's audio HAL part (cezanne: the call uplink's echo canceller) may
+link webrtc_audio_processing as the platform's preprocessing effects do.
+---
+diff --git a/Android.bp b/Android.bp
+index 3dd5608..79a9f51 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -173,6 +173,7 @@ cc_defaults {
+     visibility: [
+         "//frameworks/av/media/libeffects/preprocessing:__subpackages__",
+         "//device/google/cuttlefish/host/frontend/webrtc:__subpackages__",
++        "//device/xiaomi:__subpackages__",
+     ],
+ }
+ 

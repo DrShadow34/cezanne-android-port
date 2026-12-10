@@ -1,0 +1,68 @@
+gpu debayer: LIBCAMERA_DEBAYER_GPU_TIME logs the statistics' time too
+
+The mean and the longest of every 30 frames with statistics (sync, mapping
+and the pass itself): 4.5 ms for a 4624x2600 frame, every other frame
+while the autofocus runs. Not what held the 60 fps mode back.
+---
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index d0d0c73b..a60900ab 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -762,6 +762,10 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 
+ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
+ {
++	static const bool statsTime = utils::secure_getenv("LIBCAMERA_DEBAYER_GPU_TIME");
++	bool statsFrame = false;
++	timespec ts0 = {};
++
+ 	bench_.startFrame();
+ 
+ 	/* Copy metadata from the input buffer */
+@@ -803,6 +807,9 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	metadata.planes()[0].bytesused = output->planes()[0].length;
+ 
++	/* (LIBCAMERA_DEBAYER_GPU_TIME: the statistics' time too, sync and mapping included) */
++	if (statsTime)
++		clock_gettime(CLOCK_MONOTONIC_RAW, &ts0);
+ 	/* Calculate stats for the whole frame */
+ 	if (!stats_->wantFrame(frame)) {
+ 		stats_->skipFrame(frame, 0);
+@@ -818,8 +825,22 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
+ 		}
+ 		stats_->processFrame(frame, 0, inMapped.value());
++		statsFrame = true;
+ 	}
+ 	inDmaSyncer.reset();
++	if (statsTime && statsFrame) {
++		timespec ts1 = {};
++		clock_gettime(CLOCK_MONOTONIC_RAW, &ts1);
++		int64_t ns = (ts1.tv_sec - ts0.tv_sec) * 1000000000LL + ts1.tv_nsec - ts0.tv_nsec;
++		statsNs_ += ns;
++		statsMaxNs_ = std::max(statsMaxNs_, ns);
++		if (++statsFrames_ == 30) {
++			LOG(Debayer, Info) << "statistics " << statsNs_ / 30000 << " us/frame, longest "
++					   << statsMaxNs_ / 1000 << " us";
++			statsNs_ = statsMaxNs_ = 0;
++			statsFrames_ = 0;
++		}
++	}
+ 
+ 	egl_.syncOutput();
+ 	bench_.finishFrame();
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 0a8f3cd6..d67d2ce2 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -116,6 +116,9 @@ private:
+ 	float toneContrastExp_ = -1.0f;
+ 	int64_t gpuTimeNs_ = 0;
+ 	unsigned int gpuTimeFrames_ = 0;
++	int64_t statsNs_ = 0;
++	int64_t statsMaxNs_ = 0;
++	unsigned int statsFrames_ = 0;
+ 	std::vector<uint8_t> lscTexels_;
+ 
+ 	GLint textureUniformBayerDataIn_;

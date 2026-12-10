@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 12:40:00 +0100
+Subject: [PATCH] udfps: the dim layer only while a finger is on the sensor
+
+config_udfpsFrameworkDimming keeps the dim layer on for as long as the
+fingerprint overlay shows, above every window, for panels whose driver
+holds the fingerprint brightness all that time and lights the spot itself.
+cezanne's panel is in that brightness for the touch only, and the spot is
+SystemUI's white dot: with the layer always on the lock screen was too
+dark and jumped up at each touch, and the dot was dimmed with the rest.
+
+The layer is transparent until onFingerDown and again from onFingerUp, and
+an ordinary window under the fingerprint overlay. Its dimming is the
+window's alpha alone (it was the view's too, the two multiplied): at 0 the
+composer no longer has the layer, and drm_hwcomposer switches the panel
+with the frames that bring it and take it away.
+
+The keyguard hides the layer while the shade takes no touches (screen
+off, before dozing); a finger on the sensor shows it there too, as the
+panel lights the spot only with it.
+
+---
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsController.java b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsController.java
+index f189327a0..386f1e90a 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsController.java
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsController.java
+@@ -1111,6 +1111,7 @@ public class UdfpsController implements DozeReceiver, Dumpable {
+             mDeviceEntryFaceAuthInteractor.onUdfpsSensorTouched();
+         }
+         mOnFingerDown = true;
++        mOverlay.setFingerDown(true);
+         mFingerprintManager.onPointerDown(requestId, mSensorProps.sensorId, pointerId, x, y,
+                 minor, major, orientation, time, gestureStart, isAod);
+         Trace.endAsyncSection("UdfpsController.e2e.onPointerDown", 0);
+@@ -1161,6 +1162,9 @@ public class UdfpsController implements DozeReceiver, Dumpable {
+         mExecution.assertIsMainThread();
+         mActivePointerId = MotionEvent.INVALID_POINTER_ID;
+         mAcquiredReceived = false;
++        if (mOverlay != null) {
++            mOverlay.setFingerDown(false);
++        }
+         if (mOnFingerDown) {
+             mFingerprintManager.onPointerUp(requestId, mSensorProps.sensorId, pointerId, x,
+                     y, minor, major, orientation, time, gestureStart, isAod);
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt
+index 5def052bb..285c5818f 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsControllerOverlay.kt
+@@ -283,6 +283,11 @@ constructor(
+         return false
+     }
+ 
++    /** A finger is on / off the sensor: the dim layer follows. */
++    fun setFingerDown(down: Boolean) {
++        udfpsHelper?.fingerDown = down
++    }
++
+     private fun addViewNowOrLater(view: View, animation: UdfpsAnimationViewController<*>?) {
+         udfpsHelper?.addDimLayer()
+         addViewRunnable =
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsHelper.kt b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsHelper.kt
+index af069676c..06867aa78 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsHelper.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/UdfpsHelper.kt
+@@ -84,8 +84,9 @@ class UdfpsHelper(
+         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+         flags = Utils.FINGERPRINT_OVERLAY_LAYOUT_PARAM_FLAGS or
+                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+-        privateFlags = WindowManager.LayoutParams.PRIVATE_FLAG_TRUSTED_OVERLAY or
+-                WindowManager.LayoutParams.PRIVATE_FLAG_IS_ROUNDED_CORNERS_OVERLAY
++        // not a rounded corners overlay: those are above every window, the sensor's
++        // white spot too; as it is, the layer is under the fingerprint overlay added after it
++        privateFlags = WindowManager.LayoutParams.PRIVATE_FLAG_TRUSTED_OVERLAY
+         // Avoid announcing window title
+         accessibilityTitle = " "
+         inputFeatures = WindowManager.LayoutParams.INPUT_FEATURE_SPY
+@@ -94,7 +95,6 @@ class UdfpsHelper(
+     private val alphaAnimator = ValueAnimator().apply {
+         duration = 800L
+         addUpdateListener { animator ->
+-            view.alpha = animator.animatedValue as Float
+             dimLayoutParams.alpha = animator.animatedValue as Float
+             try {
+                 windowManager.updateViewLayout(view, dimLayoutParams)
+@@ -152,17 +152,41 @@ class UdfpsHelper(
+         val adjustedBrightness =
+             (currentBrightness.coerceIn(minBrightness, maxBrightness) * maxPanelBrightness).toInt()
+ 
+-        val targetAlpha = brightnessAlphaMap[adjustedBrightness]?.div(255.0f)
+-            ?: interpolateAlpha(adjustedBrightness)
++        val targetAlpha = if (!fingerDown) 0f else brightnessAlphaMap[adjustedBrightness]
++            ?.div(255.0f) ?: interpolateAlpha(adjustedBrightness)
+ 
+         Log.i(TAG, "Adjusted Brightness: $adjustedBrightness, Alpha: $targetAlpha")
+ 
+-        alphaAnimator.setFloatValues(view.alpha, targetAlpha)
+-        // Set the dim for both the view and the layout
+-        view.alpha = targetAlpha
++        alphaAnimator.setFloatValues(dimLayoutParams.alpha, targetAlpha)
++        // The window's alpha alone (it was the view's too, the two multiplied): at 0 the
++        // layer is gone for the composer, which switches the panel with the layer
+         dimLayoutParams.alpha = targetAlpha
+     }
+ 
++    /**
++     * The panel is in its fingerprint brightness only while a finger is on the sensor: the
++     * layer dims only then, and the composer (drm_hwcomposer) switches the panel in the
++     * frames that bring the layer and take it away.
++     */
++    private var shadeTouchable = false
++
++    var fingerDown = false
++        set(value) {
++            if (field == value) return
++            field = value
++            // also where the keyguard has the layer hidden (screen off, not dozing
++            // yet): the display is all but dark there, and without the layer the panel
++            // would not light the spot
++            if (isKeyguard) {
++                view.isVisible = value || shadeTouchable
++            }
++            alphaAnimator.cancel()
++            brightnessToAlpha()
++            if (view.isAttachedToWindow) {
++                windowManager.updateViewLayout(view, dimLayoutParams)
++            }
++        }
++
+     fun addDimLayer() {
+         brightnessToAlpha()
+         windowManager.addView(view, dimLayoutParams)
+@@ -205,7 +229,8 @@ class UdfpsHelper(
+     private suspend fun listenForShadeTouchability(scope: CoroutineScope): Job {
+         return scope.launch {
+             shadeInteractor.isShadeTouchable.collect {
+-                view.isVisible = it
++                shadeTouchable = it
++                view.isVisible = it || fingerDown
+                 if (view.isVisible) {
+                     brightnessToAlpha()
+                     alphaAnimator.cancel()

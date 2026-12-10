@@ -1,0 +1,21 @@
+# GNSS: our receiver on the CONNSYS DSPs (gps_drv_dl_v010, loaded with the
+# other CONNSYS modules), a wake lock while the receiver runs. The IGS orbit
+# download is cezanne-gnss-orbits' (a HAL may not use the network): the HAL
+# asks for it by changing vendor.cezanne.gnss.fetch.
+on post-fs-data
+    mkdir /data/vendor/gnss 0770 gps gps
+
+service vendor.gnss-cezanne /vendor/bin/hw/android.hardware.gnss-service.cezanne
+    class hal
+    user gps
+    group gps wakelock
+
+service vendor.cezanne-gnss-orbits /vendor/bin/cezanne-gnss-orbits
+    class late_start
+    user gps
+    group gps inet
+    oneshot
+    disabled
+
+on property:vendor.cezanne.gnss.fetch=*
+    start vendor.cezanne-gnss-orbits

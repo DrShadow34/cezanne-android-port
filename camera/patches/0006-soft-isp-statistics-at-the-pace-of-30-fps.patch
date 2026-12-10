@@ -1,0 +1,241 @@
+soft ISP: statistics and autofocus at the pace of a 30 fps stream
+
+With a lens (autofocus) the GPU debayer mapped every raw frame and read
+it on the CPU for the sharpness grid, and every 4th for the full
+statistics: at 60 and 120 fps (the IMX682's fast modes) more than a
+frame's time. SwStatsCpu takes a frame divisor, the sensor mode's frame
+rate over 30 (SoftwareIsp::configure(), from the mode's timing): the
+sharpness grid on every nth frame, the full statistics on every 4 nth,
+the frames between are not mapped at all (skipFrame()). The autofocus
+counts its settle and wait times in frames: divided by the same n, they
+stay what they were in time.
+---
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -62,9 +62,26 @@
+ 	void setAfEnabled(bool enable) { afWanted_ = enable; }
+ 	bool afEnabled() const { return afWanted_ && afSupported_; }
+ 
++	/*
++	 * Statistics at the pace of a 30 fps stream: with a divisor n (the
++	 * frame rate over 30) the autofocus grid is taken on every nth frame
++	 * and the full statistics on every (kStatPerNumFrames * n)th. At 60
++	 * and 120 fps mapping and reading every raw frame cost more than
++	 * the frame's time.
++	 */
++	void setFrameDivisor(unsigned int divisor) { divisor_ = divisor ? divisor : 1; }
++	unsigned int frameDivisor() const { return divisor_; }
++	unsigned int statPeriod() const { return kStatPerNumFrames * divisor_; }
++	/* false: nothing of this frame is read, skipFrame() instead of processFrame() */
++	bool wantFrame(uint32_t frame) const
++	{
++		return frame % statPeriod() == 0 || (afEnabled() && frame % divisor_ == 0);
++	}
++	void skipFrame(uint32_t frame, uint32_t bufferId);
++
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+-		if (frame % kStatPerNumFrames)
++		if (frame % statPeriod())
+ 			return;
+ 
+ 		if ((y & ySkipMask_) || y < static_cast<unsigned int>(window_.y) ||
+@@ -76,7 +93,7 @@
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+-		if (frame % kStatPerNumFrames)
++		if (frame % statPeriod())
+ 			return;
+ 
+ 		if ((y & ySkipMask_) || y < static_cast<unsigned int>(window_.y) ||
+@@ -135,6 +152,7 @@
+ 	/* autofocus / white balance grid: bits beyond 8 per pixel (0 or 2) */
+ 	unsigned int gridShift_ = 0;
+ 	bool afWanted_ = false;
++	unsigned int divisor_ = 1;
+ 	/* 8-bit unpacked Bayer: red and blue offsets in a 2x2 block */
+ 	unsigned int redX_ = 0, redY_ = 0;
+ 
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -141,6 +141,17 @@
+ 		return 0;
+ 
+ 	sensorSize_ = context.sensorInfo.outputSize;
++	/*
++	 * The settle and wait times below are frames of a 30 fps stream;
++	 * the statistics come at that pace too (SwStatsCpu::setFrameDivisor()).
++	 */
++	const IPACameraSensorInfo &si = context.sensorInfo;
++	divisor_ = 1;
++	if (si.pixelRate && si.minLineLength && si.minFrameLength)
++		divisor_ = (si.pixelRate / 30 + uint64_t(si.minLineLength) * si.minFrameLength / 2) /
++			   (uint64_t(si.minLineLength) * si.minFrameLength);
++	if (!divisor_)
++		divisor_ = 1;
+ 	focusedValue_ = 0.0;
+ 	changedFrames_ = 0;
+ 
+@@ -478,22 +489,25 @@
+ 	LOG(IPASoftAf, Debug) << "Picked " << centre << " (" << voters_.size() << " tiles)";
+ }
+ 
+-void Af::process(IPAContext &context, const uint32_t frame,
++void Af::process(IPAContext &context, const uint32_t sensorFrame,
+ 		 IPAFrameContext &frameContext,
+ 		 const SwIspStats *stats, ControlList &metadata)
+ {
+ 	if (!context.lens.present)
+ 		return;
+ 
++	const uint32_t frame = sensorFrame / divisor_;
++	const bool tick = sensorFrame % divisor_ == 0;
++
+ 	/* a scan started from a request: let the first lens move settle */
+ 	if (measureFrame_ == 0 && (phase_ == Phase::Coarse || phase_ == Phase::Fine))
+ 		measureFrame_ = frame + kSettleFramesLong;
+ 
+ 	double ev = frameContext.sensor.exposure * frameContext.sensor.gain;
+-	if (lastEv_ > 0.0 && std::abs(ev / lastEv_ - 1.0) <= kEvSteady)
+-		evStableFrames_++;
+-	else
++	if (lastEv_ > 0.0 && std::abs(ev / lastEv_ - 1.0) > kEvSteady)
+ 		evStableFrames_ = 0;
++	else if (lastEv_ > 0.0 && tick)
++		evStableFrames_++;
+ 	lastEv_ = ev;
+ 
+ 	bool scanning = phase_ == Phase::Coarse || phase_ == Phase::Fine;
+@@ -502,7 +516,7 @@
+ 		/* wait for the AGC (bounded) before the first step, then hold it */
+ 		if (evStableFrames_ < kEvStableFrames &&
+ 		    frame < measureFrame_ + kEvMaxWaitFrames &&
+-		    ++evWaitFrames_ < kEvMaxWaitFrames)
++		    (evWaitFrames_ += tick) < kEvMaxWaitFrames)
+ 			return;
+ 		evWaitFrames_ = 0;
+ 		context.activeState.af.holdAgc = true;
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -70,6 +70,8 @@
+ 	Phase phase_ = Phase::Idle;
+ 	int32_t target_ = 0;
+ 	uint32_t measureFrame_ = 0;	/* first frame taken with the lens settled */
++	/* the sensor's frame rate over 30: frames are counted at 30 a second */
++	unsigned int divisor_ = 1;
+ 	int32_t bestPos_ = 0;
+ 	double bestValue_ = 0.0;
+ 	double lastValue_ = 0.0;
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -57,6 +57,9 @@
+ 
+ 	virtual const SharedFD &getStatsFD() = 0;
+ 
++	/* statistics on every nth frame only (SwStatsCpu::setFrameDivisor()) */
++	virtual void setStatsDivisor(unsigned int divisor) = 0;
++
+ 	/*
+ 	 * Rotation/flips applied to the processed output (set before
+ 	 * configure()); output sizes are given after the transform.
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -47,6 +47,7 @@
+ 	void stop() override;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
++	void setStatsDivisor(unsigned int divisor) override { stats_->setFrameDivisor(divisor); }
+ 
+ private:
+ 	friend class DebayerCpuThread;
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -736,8 +736,8 @@
+ 	p1 = pNow();
+ 
+ 	/* Calculate stats for the whole frame */
+-	if (frame % SwStatsCpu::kStatPerNumFrames && !stats_->afEnabled()) {
+-		stats_->finishFrame(frame, 0);
++	if (!stats_->wantFrame(frame)) {
++		stats_->skipFrame(frame, 0);
+ 	} else {
+ 		if (!inMapped) {
+ 			/*
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -58,6 +58,7 @@
+ 	void stop() override;
+ 
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
++	void setStatsDivisor(unsigned int divisor) override { stats_->setFrameDivisor(divisor); }
+ 	/* any flips and transposition: texture coordinates of the output quad */
+ 	bool supportsTransform([[maybe_unused]] Transform t) const override { return true; }
+ 
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -325,6 +325,14 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* the sensor mode's frame rate over 30: the pace of the statistics */
++	const IPACameraSensorInfo &si = configInfo.sensorInfo;
++	unsigned int divisor = 1;
++	if (si.pixelRate && si.minLineLength && si.minFrameLength)
++		divisor = (si.pixelRate / 30 + uint64_t(si.minLineLength) * si.minFrameLength / 2) /
++			  (uint64_t(si.minLineLength) * si.minFrameLength);
++	debayer_->setStatsDivisor(divisor);
++
+ 	LOG(SoftwareIsp, Info)
+ 		<< "Input " << inputCfg.size
+ 		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -395,7 +395,7 @@
+  */
+ void SwStatsCpu::startFrame(uint32_t frame)
+ {
+-	if (frame % kStatPerNumFrames)
++	if (frame % statPeriod())
+ 		return;
+ 
+ 	if (window_.width == 0)
+@@ -417,7 +417,7 @@
+  */
+ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ {
+-	bool valid = frame % kStatPerNumFrames == 0;
++	bool valid = frame % statPeriod() == 0;
+ 
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+@@ -631,14 +631,27 @@
+  *
+  * This may only be called after a successful setWindow() call.
+  */
++/**
++ * \brief A frame without statistics (see wantFrame())
++ * \param[in] frame The frame number
++ * \param[in] bufferId ID of the statistics buffer
++ */
++void SwStatsCpu::skipFrame(uint32_t frame, uint32_t bufferId)
++{
++	sharedStats_->afValid = false;
++	sharedStats_->awbValid = false;
++	sharedStats_->valid = false;
++	statsReady.emit(frame, bufferId);
++}
++
+ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
+ {
+ 	sharedStats_->afValid = false;
+ 	sharedStats_->awbValid = false;
+-	if (afEnabled())
++	if (afEnabled() && frame % divisor_ == 0)
+ 		processAf(input);
+ 
+-	if (frame % kStatPerNumFrames) {
++	if (frame % statPeriod()) {
+ 		finishFrame(frame, bufferId);
+ 		return;
+ 	}

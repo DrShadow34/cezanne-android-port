@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 03:00:00 +0100
+Subject: [PATCH] hdr: capabilities and the panel's high brightness mode
+ without the colour pipeline
+
+HDR here needed vendor.hwc.drm.enable_color_pipeline, and with it every
+plane without the kernel's COLOR_PIPELINE property is rejected (mediatek-drm
+has none: no plane left, the display came up headless).
+
+For a built-in panel Android's own HDR does not need it: SurfaceFlinger
+composes HDR layers into the SDR output and uses the brightness headroom
+(the display goes brighter, SDR layers are dimmed). Two things from the
+HAL:
+- ro.vendor.hwc.drm.hdr_caps_max_nits: the EDID's HDR types (HLG added,
+  SurfaceFlinger maps it the same way) with this peak luminance;
+- ro.vendor.hwc.drm.hbm_from / hbm_path: display brightness up to hbm_from
+  is the backlight's whole range, the upper half of the rest switches the
+  panel's high brightness mode on through sysfs (the panel has one level
+  there). The fingerprint spot's mode keeps priority.
+---
+diff -urp a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+--- a/hwc/HwcDisplay.cpp	2026-11-17 02:02:12.979078059 +0100
++++ b/hwc/HwcDisplay.cpp	2026-11-17 02:02:12.987597770 +0100
+@@ -18,6 +18,7 @@
+ 
+ #include "HwcDisplay.h"
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cstdint>
+@@ -932,7 +933,25 @@ void HwcDisplay::GetHdrCapabilities(std:
+                                     float *max_luminance,
+                                     float *max_average_luminance,
+                                     float *min_luminance) {
+-  if (IsInHeadlessMode() || !hwc_->GetResMan().UseColorPipeline()) {
++  if (IsInHeadlessMode()) {
++    return;
++  }
++
++  // A panel whose HDR is SurfaceFlinger's: SDR output, brightness headroom
++  if (!hwc_->GetResMan().UseColorPipeline()) {
++    const float max_nits = Properties::HdrCapsMaxNits();
++    if (max_nits > 0.0F && handle_ == kPrimaryDisplay) {
++      float unused = 0.0F;
++      GetEdid()->GetHdrCapabilities(*types, &unused, &unused, min_luminance);
++      if (!types->empty()) {
++        if (std::find(types->begin(), types->end(), ui::Hdr::HLG) ==
++            types->end()) {
++          types->emplace_back(ui::Hdr::HLG);
++        }
++        *max_luminance = max_nits;
++        *max_average_luminance = max_nits;
++      }
++    }
+     return;
+   }
+ 
+@@ -1597,10 +1616,40 @@ auto HwcDisplay::SetBrightness(float bri
+   if (!HasBacklight()) {
+     return false;
+   }
++  const float hbm_from = Properties::HbmFrom();
++  if (brightness >= 0.0F && hbm_from > 0.0F && hbm_from < 1.0F &&
++      handle_ == kPrimaryDisplay) {
++    UpdateHbm(brightness);
++    brightness = std::min(brightness / hbm_from, 1.0F);
++  }
+   return backlight_controller_->SetBrightness(
+       brightness >= 0.0F ? std::optional<float>(brightness) : std::nullopt);
+ }
+ 
++void HwcDisplay::UpdateHbm(float brightness) {
++  const float hbm_from = Properties::HbmFrom();
++  // on in the upper half of the range above the backlight's, with a little
++  // hysteresis against a brightness that sits on the edge
++  const float edge = (hbm_from + 1.0F) / 2.0F;
++  const bool hbm = hbm_ ? brightness > edge - 0.01F : brightness > edge;
++  if (hbm == hbm_) {
++    return;
++  }
++  hbm_ = hbm;
++  if (fod_hbm_) {
++    // the fingerprint spot's mode is on: this one follows when it ends
++    fod_hbm_old_ = hbm ? '1' : '0';
++    return;
++  }
++  const std::string path = Properties::HbmPath();
++  const char mode = hbm ? '1' : '0';
++  const android::base::unique_fd fd(open(path.c_str(), O_WRONLY | O_CLOEXEC));
++  if (!fd.ok() || write(fd.get(), &mode, 1) != 1) {
++    ALOGE("HBM %c: writing %s failed: %s", mode, path.c_str(),
++          strerror(errno));
++  }
++}
++
+ void HwcDisplay::LogModesOnHotplug() {
+   if (!display_mode_reporter_) {
+     return;
+diff -urp a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+--- a/hwc/HwcDisplay.h	2026-11-17 02:02:12.980277835 +0100
++++ b/hwc/HwcDisplay.h	2026-11-17 02:02:12.986622165 +0100
+@@ -313,6 +313,11 @@ class HwcDisplay : public ICompositorDis
+   char fod_hbm_old_ = '0';  // the mode to go back to
+   float doze_brightness_ = 0.0F;  // display brightness, picks the level
+ 
++  // The panel's high brightness mode for the top of the brightness range
++  // (Properties::HbmPath, HbmFrom)
++  void UpdateHbm(float brightness);
++  bool hbm_ = false;
++
+   // Create AtomicCommitArgs to commit at the next vsync. Returns nullopt if
+   // such AtomicCommitArgs cannot be created due to lack of drm resources or
+   // invalid HwcDisplay or HwcLayer state.
+diff -urp a/utils/properties.cpp b/utils/properties.cpp
+--- a/utils/properties.cpp	2026-11-17 02:02:12.976460190 +0100
++++ b/utils/properties.cpp	2026-11-17 02:02:12.986601304 +0100
+@@ -191,6 +191,33 @@ auto Properties::FodHbmPath() -> std::st
+   return {path};
+ }
+ 
++// HDR on a built-in panel without the per-plane colour pipeline: the HDR
++// types of the panel's EDID are reported with this peak luminance (nits; 0:
++// not reported). SurfaceFlinger then composes HDR layers into the SDR output
++// with the headroom the display brightness leaves (it dims the SDR layers).
++auto Properties::HdrCapsMaxNits() -> float {
++  char value[PROPERTY_VALUE_MAX];
++  property_get("ro.vendor.hwc.drm.hdr_caps_max_nits", value, "0");
++  return std::strtof(value, nullptr);
++}
++
++// sysfs file of the panel's high brightness mode on the primary display
++// (0 off, 1 on: the panel at its peak whatever the backlight says)
++auto Properties::HbmPath() -> std::string {
++  char path[PROPERTY_VALUE_MAX];
++  property_get("ro.vendor.hwc.drm.hbm_path", path, "");
++  return {path};
++}
++
++// display brightness (0..1) where the backlight's range ends: up to it the
++// brightness is spread over the whole backlight range, the upper half of
++// what is above it is the high brightness mode (0: no such range)
++auto Properties::HbmFrom() -> float {
++  char value[PROPERTY_VALUE_MAX];
++  property_get("ro.vendor.hwc.drm.hbm_from", value, "0");
++  return std::strtof(value, nullptr);
++}
++
+ // display brightness (0..1) from which the panel dozes at its bright level
+ auto Properties::DozeBrightAbove() -> float {
+   char value[PROPERTY_VALUE_MAX];
+diff -urp a/utils/properties.h b/utils/properties.h
+--- a/utils/properties.h	2026-11-17 02:02:12.977853363 +0100
++++ b/utils/properties.h	2026-11-17 02:02:12.986577703 +0100
+@@ -42,6 +42,9 @@ class Properties {
+   static auto DozePath() -> std::string;
+   static auto FodHbmPath() -> std::string;
+   static auto DozeBrightAbove() -> float;
++  static auto HdrCapsMaxNits() -> float;
++  static auto HbmPath() -> std::string;
++  static auto HbmFrom() -> float;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
+ };

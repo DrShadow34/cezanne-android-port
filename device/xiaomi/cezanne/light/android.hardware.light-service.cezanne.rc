@@ -1,0 +1,8 @@
+# root: the LED class files are root's (0644), and the pattern trigger's
+# "pattern" file only appears when that trigger is selected, so init cannot
+# hand it over beforehand. No capabilities.
+service vendor.light-cezanne /vendor/bin/hw/android.hardware.light-service.cezanne
+    class hal
+    user root
+    group system
+    capabilities

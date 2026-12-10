@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 23:45:00 +0100
+Subject: [PATCH] cros_gralloc: keep a buffer's mapping after unlock
+
+Backends without bo_flush (the dumb driver) unmapped a buffer with its
+last unlock. Google Camera's HDR+ (libgcastartup) goes on reading the RAW
+frames of its ImageReader after the Images were closed, which works with
+ion / dma-buf grallocs (mapped until the buffer is freed) and was a
+SIGSEGV here. The mapping now lasts until drv_bo_destroy().
+
+Change-Id: I7a1b2c3d4e5f60718293a4b5c6d7e8f901234567
+---
+ cros_gralloc/cros_gralloc_buffer.cc | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/cros_gralloc/cros_gralloc_buffer.cc b/cros_gralloc/cros_gralloc_buffer.cc
+--- a/cros_gralloc/cros_gralloc_buffer.cc
++++ b/cros_gralloc/cros_gralloc_buffer.cc
+@@ -397,10 +397,14 @@
+ 	}
+ 
+ 	if (!--lockcount_) {
+-		if (lock_data_[0]) {
+-			drv_bo_flush_or_unmap(bo_, lock_data_[0]);
+-			lock_data_[0] = nullptr;
+-		}
++		/*
++		 * The mapping stays until the buffer goes (drv_bo_destroy), as with
++		 * ion / dma-buf grallocs; the next lock finds it again. Google
++		 * Camera's HDR+ still reads the RAW frames of an ImageReader after
++		 * their Images were closed: unmapped here, that is a SIGSEGV.
++		 */
++		if (lock_data_[0])
++			drv_bo_flush(bo_, lock_data_[0]);
+ 	}
+ 
+ 	return 0;
+-- 
+2.47.0

@@ -1,0 +1,67 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] power: supply: mt6359-gauge: a steady status near full
+
+With the charger at its termination the charge current wanders around
+zero, and the status, taken from its sign, changed between charging and
+not charging every 10-20 s at 99 % (healthd: st=2 / st=4, c=+1831 / 0 /
+-3662 uA...): Android's battery light went on and off with it.
+
+Full from 98 % once the current is under 200 mA, held while the charger
+is there and the level above 95 %; elsewhere charging / not charging only
+change with more than 30 mA one way. While the gauge itself holds the
+charger off (temperature, charge limit) the status is not charging.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/power/supply/mt6359-gauge.c b/drivers/power/supply/mt6359-gauge.c
+--- a/drivers/power/supply/mt6359-gauge.c	2026-11-16 20:23:15.927187510 +0100
++++ b/drivers/power/supply/mt6359-gauge.c	2026-11-16 22:59:08.404197842 +0100
+@@ -53,6 +53,9 @@
+ /* weight of the OCV estimate per update: 1/32, about 5 min time constant */
+ #define OCV_CORR_SHIFT			5
+ #define OCV_CORR_MAX_UA			1000000
++/* status: full below this charge current near the top; the dead band around zero */
++#define GAUGE_FULL_UA		200000
++#define GAUGE_STATUS_UA		30000
+ 
+ #define CHG_TEMP_HOT			500
+ #define CHG_TEMP_HOT_RESUME		470
+@@ -326,14 +329,34 @@ static bool gauge_update(struct mt6359_g
+ 	cap = min(cap, 100);
+ 	gauge_charge_guard(g, cap);
+ 
+-	if (!online)
++	/*
++	 * Near the top the charger ends the charge and tops up now and then:
++	 * the current wanders around zero, and a status by its sign alone went
++	 * charging / not charging every few seconds at 99 % (Android's battery
++	 * light with it). Full from 98 % once the current is down to a
++	 * termination current, held while the charger is there and the level
++	 * above 95 %; below that the status only changes with the current
++	 * clearly one way.
++	 */
++	if (!online) {
+ 		status = POWER_SUPPLY_STATUS_DISCHARGING;
+-	else if (cap == 100)
++	} else if (g->temp_inhibit || g->limit_inhibit) {
++		/* held off by gauge_charge_guard(): too hot / cold, or the charge limit */
++		status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	} else if (cap == 100 || (cap >= 98 && g->curr_ua < GAUGE_FULL_UA) ||
++		   (g->status == POWER_SUPPLY_STATUS_FULL && cap >= 96)) {
+ 		status = POWER_SUPPLY_STATUS_FULL;
+-	else if (g->curr_ua > 0)
++	} else if (g->curr_ua > GAUGE_STATUS_UA) {
+ 		status = POWER_SUPPLY_STATUS_CHARGING;
+-	else
++	} else if (g->curr_ua < -GAUGE_STATUS_UA) {
+ 		status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	} else if (g->status == POWER_SUPPLY_STATUS_CHARGING ||
++		   g->status == POWER_SUPPLY_STATUS_NOT_CHARGING) {
++		status = g->status;
++	} else {
++		status = g->curr_ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
++					  POWER_SUPPLY_STATUS_NOT_CHARGING;
++	}
+ 
+ 	if (cap == g->capacity && status == g->status)
+ 		return false;

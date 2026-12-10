@@ -1,0 +1,324 @@
+gpu debayer: a 16-bit texture read four texels at a time
+
+The Malvar filter read 13 texels a pixel, each a two-byte GR88 texel put
+together in the shader: 3.3 of the 9 ms the GPU took for a 3844x2162
+frame went into the 12 reads beyond the first. Where the context is
+GLES 3.1 with GL_EXT_texture_norm16 the frame is one GL_R16_EXT texture
+(DRM R16) and the unpacked shader, as GLSL ES 3.10, takes the pixel, its
+eight neighbours and the two above and below from four textureGather()
+and the two at the sides singly: 6 reads, 7.8 ms. The values are the
+same: a shader with both ways put out their difference x 50 and the
+picture was zero in all 8.3 million pixels (one tap changed on purpose:
+non-zero nearly everywhere).
+
+The other shaders stay GLSL ES 1.00; a context without the two keeps the
+old read.
+---
+diff --git a/include/libcamera/internal/egl.h b/include/libcamera/internal/egl.h
+index e32cffa6..95f4fff6 100644
+--- a/include/libcamera/internal/egl.h
++++ b/include/libcamera/internal/egl.h
+@@ -34,7 +34,11 @@ namespace libcamera {
+ LOG_DECLARE_CATEGORY(eGL)
+ 
+ /**
+- * \class eGLImage
++ * \#ifndef GL_R16_EXT
++#define GL_R16_EXT 0x822A
++#endif
++
++class eGLImage
+  * \brief Helper class for managing EGL image resources
+  *
+  * The eGLImage class encapsulates OpenGL ES texture and framebuffer objects
+@@ -115,6 +119,8 @@ public:
+ 	int attachTextureToFBO(eGLImage &eglImage);
+ 	void activateBindTexture(eGLImage &eglImage);
+ 
++	bool norm16Gather();
++
+ 	void pushEnv(std::vector<std::string> &shaderEnv, const char *str);
+ 	void makeCurrent();
+ 
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index 3757171e..8e132526 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -179,6 +179,10 @@ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ 	case GL_LUMINANCE:
+ 		drm_format = DRM_FORMAT_R8;
+ 		break;
++	case GL_R16_EXT:
++		/* a 16-bit sample a texel (see norm16Gather()) */
++		drm_format = DRM_FORMAT_R16;
++		break;
+ 	case GL_RG:
+ 		/*
+ 		 * GL_RG: R is the first byte (the low byte of a 16-bit
+@@ -295,7 +299,10 @@ void eGL::createTexture2D(eGLImage &eglImage, void *data)
+ 	activateBindTexture(eglImage);
+ 
+ 	// Generate texture, bind, associate image to texture, configure, unbind
+-	glTexImage2D(GL_TEXTURE_2D, 0, eglImage.format_, eglImage.width_, eglImage.height_, 0, eglImage.format_, GL_UNSIGNED_BYTE, data);
++	if (eglImage.format_ == GL_R16_EXT)
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_R16_EXT, eglImage.width_, eglImage.height_, 0, GL_RED, GL_UNSIGNED_SHORT, data);
++	else
++		glTexImage2D(GL_TEXTURE_2D, 0, eglImage.format_, eglImage.width_, eglImage.height_, 0, eglImage.format_, GL_UNSIGNED_BYTE, data);
+ 
+ 	// Nearest filtering
+ 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+@@ -374,7 +381,10 @@ void eGL::updateTexture2D(eGLImage &eglImage, void *data)
+ 	activateBindTexture(eglImage);
+ 
+ 	// Update an already existing texture
+-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, eglImage.width_, eglImage.height_, eglImage.format_, GL_UNSIGNED_BYTE, data);
++	if (eglImage.format_ == GL_R16_EXT)
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, eglImage.width_, eglImage.height_, GL_RED, GL_UNSIGNED_SHORT, data);
++	else
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, eglImage.width_, eglImage.height_, eglImage.format_, GL_UNSIGNED_BYTE, data);
+ }
+ 
+ /**
+@@ -549,6 +559,28 @@ void eGL::deleteProgram(GLuint programId)
+  * Appends a preprocessor definition to the shader environment vector.
+  * These definitions are prepended to shader source code during compilation.
+  */
++/**
++ * \brief 16-bit textures and textureGather() in this context
++ *
++ * GLES 3.1 with GL_EXT_texture_norm16: a 16-bit Bayer frame can be one
++ * GL_R16_EXT texture, read four texels at a time by a GLSL ES 3.10 shader.
++ *
++ * \return True if both are there
++ */
++bool eGL::norm16Gather()
++{
++	const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
++	const char *extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
++	int major = 0, minor = 0;
++
++	if (!version || !extensions ||
++	    sscanf(version, "OpenGL ES %d.%d", &major, &minor) != 2)
++		return false;
++
++	return (major > 3 || (major == 3 && minor >= 1)) &&
++	       strstr(extensions, "GL_EXT_texture_norm16");
++}
++
+ void eGL::pushEnv(std::vector<std::string> &shaderEnv, const char *str)
+ {
+ 	std::string addStr = str;
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index b2f8b8b0..20729a0e 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -20,10 +20,20 @@ precision highp float;
+ #endif
+ 
+ /** Monochrome RGBA or GL_LUMINANCE Bayer encoded texture.*/
++#if __VERSION__ >= 300
++/* GLSL ES 3.10, for the 16-bit texture read with textureGather (GATHER16) */
++#define VARYING in
++#define texture2D texture
++out vec4 fragColor;
++#define gl_FragColor fragColor
++uniform highp sampler2D tex_y;
++#else
++#define VARYING varying
+ uniform sampler2D       tex_y;
+-varying vec4            center;
+-varying vec4            yCoord;
+-varying vec4            xCoord;
++#endif
++VARYING vec4            center;
++VARYING vec4            yCoord;
++VARYING vec4            xCoord;
+ uniform vec3            awb;
+ uniform mat3            ccm;
+ uniform vec3            blacklevel;
+@@ -48,7 +58,18 @@ uniform sampler2D       lsc_tex;
+ uniform vec2            lsc_size;
+ 
+ 
+-#if defined(RAW10P)
++#if defined(GATHER16)
++/*
++ * One 16-bit sample a texel, scaled as the two-byte read below gives it
++ * (low byte / 4 + high byte x 64 of 0..1 each: the 10-bit value / 1020)
++ */
++#if defined(RAW12P)
++#define RAW_SCALE (65535.0 / 4080.0)
++#else
++#define RAW_SCALE (65535.0 / 1020.0)
++#endif
++#define fetch(x, y) (texture2D(tex_y, vec2(x, y)).r * RAW_SCALE)
++#elif defined(RAW10P)
+ #define pixel(p) p.r / 4.0 + p.g * 64.0
+ #define fetch(x, y) pixel(texture2D(tex_y, vec2(x, y)))
+ #elif defined(RAW12P)
+@@ -151,9 +172,91 @@ vec3 demosaicAt(vec2 q)
+     return demosaic(c, xc, yc);
+ }
+ 
++#if defined(GATHER16)
++#define texel(q) (texelFetch(tex_y, q, 0).r * RAW_SCALE)
++
++/*
++ * The same filter at the integer raw pixel q with 6 reads instead of 13: four
++ * textureGather() (each the 2x2 texels around a texel corner: .w top left,
++ * .z top right, .x bottom left, .y bottom right) hold the pixel, its eight
++ * neighbours and the two at a distance of 2 above and below; the two at the
++ * sides are read singly. The 12 reads beyond the first were 3.3 of the 9 ms
++ * the GPU took for a 3844x2162 frame.
++ */
++vec3 demosaicQ(ivec2 q)
++{
++    ivec2 size = textureSize(tex_y, 0);
++    vec2 ts = 1.0 / vec2(size);
++    vec2 o = vec2(q);
++    vec4 g1 = textureGather(tex_y, o * ts);                     /* (-1,-1) ( 0,-1) / (-1, 0) ( 0, 0) */
++    vec4 g2 = textureGather(tex_y, (o + 1.0) * ts);             /* ( 0, 0) ( 1, 0) / ( 0, 1) ( 1, 1) */
++    vec4 g3 = textureGather(tex_y, (o + vec2(1.0, -1.0)) * ts); /* ( 0,-2) ( 1,-2) / ( 0,-1) ( 1,-1) */
++    vec4 g4 = textureGather(tex_y, (o + vec2(0.0, 2.0)) * ts);  /* (-1, 1) ( 0, 1) / (-1, 2) ( 0, 2) */
++    float e = texelFetch(tex_y, ivec2(max(q.x - 2, 0), q.y), 0).r +
++              texelFetch(tex_y, ivec2(min(q.x + 2, size.x - 1), q.y), 0).r;
++
++    float C = g1.y * RAW_SCALE;
++    float diag = (g1.w + g2.y + g3.y + g4.w) * RAW_SCALE;
++    /* (0,-2) + (0,2), (0,-1) + (0,1), (-2,0) + (2,0), (-1,0) + (1,0) */
++    vec4 value = vec4(g3.w + g4.y, g1.z + g2.x, e, g1.x + g2.z) * RAW_SCALE;
++
++    const vec4 kC = vec4( 4.0,  6.0,  5.0,  5.0) / 8.0;
++    const vec4 kA = vec4(-1.0, -1.5,  0.5, -1.0) / 8.0;
++    const vec4 kB = vec4( 2.0,  0.0,  0.0,  4.0) / 8.0;
++    const vec4 kD = vec4( 0.0,  2.0, -1.0, -1.0) / 8.0;
++    vec4 PATTERN = (kC.xyz * C).xyzz;
++    PATTERN.yzw += (kD.yz * diag).xyy;
++    PATTERN += (kA.xyz * value[0]).xyzx + (kA.xywz.xyw * value[2]).xyxz;
++    PATTERN.xw += kB.xw * value[1];
++    PATTERN.xz += kB.xywz.xz * value[3];
++
++    vec2 alternate = mod(vec2(q) + tex_bayer_first_red, 2.0);
++    return (alternate.y == 0.0) ?
++        ((alternate.x == 0.0) ?
++            vec3(C, PATTERN.xy) :
++            vec3(PATTERN.z, C, PATTERN.w)) :
++        ((alternate.x == 0.0) ?
++            vec3(PATTERN.w, C, PATTERN.z) :
++            vec3(PATTERN.yx, C));
++}
++#endif
++
+ void main(void) {
+     vec3 rgb;
+ 
++#if defined(GATHER16)
++    vec2 lscPos;
++    /* the raw pixel the position falls into; snapped to its quad's even site when scaling down */
++    vec2 pq = floor(center.zw);
++    if (snap > 0.5)
++        pq -= mod(pq, 2.0);
++    ivec2 q = ivec2(pq - tex_bayer_first_red);
++
++    if (distortion > 0.5) {
++        /* as below: the four raw pixels around the distorted position, blended */
++        vec2 p = center.zw - tex_bayer_first_red - 0.5;
++        vec2 v = p - dist_centre;
++        float r2 = dot(v, v) / (dist_radius * dist_radius);
++        p = dist_centre + v * (1.0 + r2 * (dist_k.x + r2 * (dist_k.y + r2 * (dist_k.z + r2 * dist_k.w))));
++        vec2 fq = floor(p);
++        vec2 f = p - fq;
++        ivec2 iq = ivec2(fq);
++        rgb = mix(mix(demosaicQ(iq), demosaicQ(iq + ivec2(1, 0)), f.x),
++                  mix(demosaicQ(iq + ivec2(0, 1)), demosaicQ(iq + ivec2(1, 1)), f.x),
++                  f.y);
++        lscPos = p;
++    } else {
++        if (snap > 1.5)
++            /* q is the quad's red site */
++            rgb = vec3(texel(q),
++                       0.5 * (texel(q + ivec2(1, 0)) + texel(q + ivec2(0, 1))),
++                       texel(q + ivec2(1, 1)));
++        else
++            rgb = demosaicQ(q);
++        lscPos = vec2(q);
++    }
++#else
++
+ 
+     vec4 c = center;
+     vec4 xc = xCoord;
+@@ -212,6 +315,8 @@ void main(void) {
+         lscPos = c.zw - tex_bayer_first_red - 0.5;
+     }
+ 
++#endif
++
+     /*
+      * \todo: Black level normalising, AWB and digital gain could be
+      * reworked into a single multiplication.
+diff --git a/src/libcamera/shaders/bayer_unpacked.vert b/src/libcamera/shaders/bayer_unpacked.vert
+index 423dde0f..f38d1a35 100644
+--- a/src/libcamera/shaders/bayer_unpacked.vert
++++ b/src/libcamera/shaders/bayer_unpacked.vert
+@@ -16,8 +16,15 @@ Copyright (C) 2021, Linaro
+ 
+ //Vertex Shader
+ 
+-attribute vec4 vertexIn;
+-attribute vec2 textureIn;
++#if __VERSION__ >= 300
++#define ATTRIBUTE in
++#define VARYING out
++#else
++#define ATTRIBUTE attribute
++#define VARYING varying
++#endif
++ATTRIBUTE vec4 vertexIn;
++ATTRIBUTE vec2 textureIn;
+ 
+ uniform mat4 proj_matrix;
+ 
+@@ -30,15 +37,15 @@ uniform vec2            tex_bayer_first_red;
+ 
+ /** .xy = Pixel being sampled in the fragment shader on the range [0, 1]
+     .zw = ...on the range [0, sourceSize], offset by firstRed */
+-varying vec4            center;
++VARYING vec4            center;
+ 
+ /** center.x + (-2/w, -1/w, 1/w, 2/w); These are the x-positions */
+ /** of the adjacent pixels.*/
+-varying vec4            xCoord;
++VARYING vec4            xCoord;
+ 
+ /** center.y + (-2/h, -1/h, 1/h, 2/h); These are the y-positions */
+ /** of the adjacent pixels.*/
+-varying vec4            yCoord;
++VARYING vec4            yCoord;
+ 
+ uniform float stride_factor;
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index a60900ab..81234645 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -268,6 +268,19 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 		break;
+ 	};
+ 
++	/*
++	 * 16-bit samples as one R16 texture read with textureGather() where
++	 * the context has both: 6 reads a pixel instead of 13 (the unpacked
++	 * shader's GATHER16), which needs GLSL ES 3.10.
++	 */
++	if (glFormat_ == GL_RG && fragmentShaderData.data() == bayer_unpacked_frag.data() &&
++	    egl_.norm16Gather()) {
++		glFormat_ = GL_R16_EXT;
++		shaderEnv[0] = "#version 310 es\n";
++		egl_.pushEnv(shaderEnv, "#define GATHER16");
++		LOG(Debayer, Info) << "16-bit texture, gathered reads";
++	}
++
+ 	if (egl_.compileVertexShader(vertexShaderId_, vertexShaderData,
+ 				     shaderEnv)) {
+ 		LOG(Debayer, Error) << "Compile vertex shader fail";

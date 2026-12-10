@@ -1,0 +1,37 @@
+simple: sensorConfig names the sensor mode
+
+The pipeline took the smallest sensor frame that covers the streams. The
+IMX682 now has a third mode, 4624x2600 at 60 fps, smaller than the
+binned 4624x3472: every session below 2600 rows would have run in it (a
+16:9 cut of the field). A configuration with sensorConfig set gets the
+mode of that output size.
+---
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1275,8 +1275,26 @@
+ 	const SimpleCameraData::Configuration *maxPipeConfig = nullptr;
+ 	pipeConfig_ = nullptr;
+ 
++	/*
++	 * An application that names the sensor's output size (sensorConfig)
++	 * gets that sensor mode, whatever the streams would need: modes of
++	 * one sensor differ in more than their size (field of view, frame
++	 * rate).
++	 */
++	bool pinned = false;
++	if (sensorConfig) {
++		for (const SimpleCameraData::Configuration *pipeConfig : *configs)
++			pinned |= pipeConfig->sensorSize == sensorConfig->outputSize;
++		if (!pinned)
++			LOG(SimplePipeline, Warning)
++				<< "No sensor mode of " << sensorConfig->outputSize;
++	}
++
+ 	for (const SimpleCameraData::Configuration *pipeConfig : *configs) {
+ 		const Size &captureSize = pipeConfig->captureSize;
++
++		if (pinned && pipeConfig->sensorSize != sensorConfig->outputSize)
++			continue;
+ 		const Size &maxOutputSize = pipeConfig->outputSizes.max;
+ 
+ 		if (maxOutputSize.width >= maxProcessedStreamSize.width &&

@@ -1,0 +1,227 @@
+af: continuous mode waits for a still picture, then probes and climbs
+
+A pan or a shaking hand during a video changed the sharpness measure for
+long enough to start a sweep of the whole lens range. Now the scene has to
+hold still first; then the lens is tried a step to either side and climbs
+towards the gain, or stays (another picture at the same distance). A full
+scan is left for a flat picture that lost most of its sharpness, and for a
+climb that does not end. A scan on request (tap to focus) is kept when the
+mode goes back to continuous.
+
+--- a/src/ipa/simple/algorithms/af.cpp	2026-11-17 13:18:38.775075014 +0100
++++ b/src/ipa/simple/algorithms/af.cpp	2026-11-17 13:19:24.650077521 +0100
+@@ -59,6 +59,22 @@
+ /* continuous mode: rescan after the metric stays this far off for a while */
+ constexpr double kChangeRatio = 0.5;
+ constexpr unsigned int kChangeFrames = 20;
++/*
++ * ... and only once the picture holds still: a pan or a shaking hand moves
++ * the metric every frame and used to end in a sweep of the whole range in
++ * the middle of a video.  Still means the last kSteadyFrames values within
++ * kSteadyRatio of each other.  Then the lens is first tried a little to
++ * either side: no gain there, the focus was right and only the picture is
++ * another one (kept, unless the metric fell below kLostRatio of its
++ * reference: a blurred picture is flat as well); a gain, and the lens
++ * climbs that way step by step.
++ */
++constexpr unsigned int kSteadyFrames = 12;
++constexpr double kSteadyRatio = 1.25;
++constexpr double kProbeGain = 1.12;
++constexpr double kClimbGain = 1.02;
++constexpr unsigned int kClimbSteps = 16;
++constexpr double kLostRatio = 0.3;
+ /* first scan after start: let the AGC converge */
+ constexpr unsigned int kStartupFrames = 20;
+ /*
+@@ -161,10 +177,18 @@
+ 	if (mode && *mode != mode_) {
+ 		mode_ = *mode;
+ 		LOG(IPASoftAf, Debug) << "AfMode " << mode_;
+-		if (mode_ == controls::AfModeContinuous)
+-			startScan(context);
+-		else
++		if (mode_ == controls::AfModeContinuous) {
++			/* after a scan on request (tap to focus): keep its result */
++			if (phase_ == Phase::Focused) {
++				focusedValue_ = 0.0;
++				changedFrames_ = 0;
++				recent_.clear();
++			} else {
++				startScan(context);
++			}
++		} else {
+ 			phase_ = Phase::Idle;
++		}
+ 	}
+ 
+ 	bool refocus = false;
+@@ -270,6 +294,7 @@
+ 	curves_.clear();
+ 	voters_.clear();
+ 	remeasure_ = true;
++	recent_.clear();
+ 	target_ = min_;
+ 	measureFrame_ = 0;
+ 	context.activeState.af.position = target_;
+@@ -506,18 +531,25 @@
+ 				focusedValue_ = value;
+ 				break;
+ 			}
+-			/* refocus once the scene has changed for a while */
++			/* refocus once the scene has changed for a while and is still */
++			recent_.push_back(value);
++			if (recent_.size() > kSteadyFrames)
++				recent_.erase(recent_.begin());
+ 			if (focusedValue_ > 0.0 &&
+ 			    (value < focusedValue_ * kChangeRatio ||
+ 			     value > focusedValue_ / kChangeRatio))
+ 				changedFrames_++;
+ 			else
+ 				changedFrames_ = 0;
+-			if (changedFrames_ >= kChangeFrames) {
+-				startScan(context);
+-				measureFrame_ = frame + kSettleFramesLong;
++			if (changedFrames_ >= kChangeFrames && recent_.size() == kSteadyFrames) {
++				auto [lo, hi] = std::minmax_element(recent_.begin(), recent_.end());
++				if (*lo > 0.0 && *hi <= *lo * kSteadyRatio)
++					startProbe(context, frame, value);
+ 			}
+ 			break;
++		case Phase::Probe:
++			probeStep(context, frame, value);
++			break;
+ 		case Phase::Idle:
+ 			break;
+ 		}
+@@ -530,6 +562,7 @@
+ 		state = controls::AfStateScanning;
+ 		break;
+ 	case Phase::Focused:
++	case Phase::Probe:
+ 		state = controls::AfStateFocused;
+ 		break;
+ 	case Phase::Failed:
+@@ -543,6 +576,91 @@
+ 	metadata.set(controls::LensPosition, dioptres(context.activeState.af.position));
+ }
+ 
++/* continuous mode, the scene changed: is the lens still at the peak? */
++void Af::startProbe(IPAContext &context, uint32_t frame, double value)
++{
++	phase_ = Phase::Probe;
++	probeStage_ = 0;
++	probeCentre_ = target_;
++	probeValue_ = value;
++	probeLost_ = value < focusedValue_ * kLostRatio;
++	changedFrames_ = 0;
++	recent_.clear();
++	LOG(IPASoftAf, Debug) << "Probe at " << target_ << ", value " << value;
++	moveTo(context, target_ + probeStepSize(), frame);
++}
++
++int32_t Af::probeStepSize() const
++{
++	return std::max<int32_t>(step_ / kFineDivider, 1) * 2;
++}
++
++void Af::probeStep(IPAContext &context, uint32_t frame, double value)
++{
++	const int32_t step = probeStepSize();
++
++	switch (probeStage_) {
++	case 0:		/* measured on the near side */
++		probeNear_ = target_ != probeCentre_ ? value : 0.0;
++		probeStage_ = 1;
++		moveTo(context, probeCentre_ - step, frame);
++		return;
++	case 1: {	/* measured on the far side */
++		double far = target_ != probeCentre_ ? value : 0.0;
++		double side = std::max(probeNear_, far);
++		if (side < probeValue_ * kProbeGain) {
++			if (probeLost_) {
++				/* flat and much less than it was: could be far off */
++				startScan(context);
++				measureFrame_ = frame + kSettleFramesLong;
++				return;
++			}
++			break;	/* still the sharpest: only another picture */
++		}
++		probeDir_ = probeNear_ > far ? step : -step;
++		probeValue_ = side;
++		probeStage_ = 2;
++		probeSteps_ = 0;
++		if (probeDir_ > 0) {
++			/* the lens is on the far side now */
++			probeCentre_ += step;
++			moveTo(context, probeCentre_, frame);
++			probeStage_ = 3;
++			return;
++		}
++		probeCentre_ = target_;
++		moveTo(context, probeCentre_ + probeDir_, frame);
++		return;
++	}
++	case 3:		/* back on the better (near) side: climb from here */
++		probeValue_ = value;
++		probeStage_ = 2;
++		moveTo(context, probeCentre_ + probeDir_, frame);
++		return;
++	default:	/* climbing: probeCentre_ is the best so far */
++		if (target_ != probeCentre_ && value >= probeValue_ * kClimbGain &&
++		    ++probeSteps_ < kClimbSteps) {
++			probeCentre_ = target_;
++			probeValue_ = value;
++			moveTo(context, probeCentre_ + probeDir_, frame);
++			return;
++		}
++		if (probeSteps_ >= kClimbSteps) {
++			startScan(context);
++			measureFrame_ = frame + kSettleFramesLong;
++			return;
++		}
++		break;
++	}
++
++	phase_ = Phase::Focused;
++	focusedValue_ = 0.0;	/* measured again once the lens is back */
++	changedFrames_ = 0;
++	recent_.clear();
++	moveTo(context, probeCentre_, frame);
++	LOG(IPASoftAf, Debug) << "Probe done at " << probeCentre_;
++}
++
+ float Af::dioptres(int32_t pos) const
+ {
+ 	if (max_ <= min_)
+--- a/src/ipa/simple/algorithms/af.h	2026-11-17 13:18:38.949076391 +0100
++++ b/src/ipa/simple/algorithms/af.h	2026-11-17 13:19:10.430346226 +0100
+@@ -42,6 +42,7 @@
+ 		Fine,		/* around the voted position, small steps */
+ 		Focused,
+ 		Failed,
++		Probe,		/* continuous: a step to either side, then a climb */
+ 	};
+ 
+ 	void meterTiles();
+@@ -50,6 +51,9 @@
+ 	void moveTo(IPAContext &context, int32_t position, uint32_t frame);
+ 	void scanStep(IPAContext &context, uint32_t frame, const SwIspStats *stats);
+ 	void vote(IPAContext &context, uint32_t frame);
++	void startProbe(IPAContext &context, uint32_t frame, double value);
++	void probeStep(IPAContext &context, uint32_t frame, double value);
++	int32_t probeStepSize() const;
+ 	float dioptres(int32_t position) const;
+ 	int32_t position(float dioptres) const;
+ 
+@@ -85,6 +89,11 @@
+ 
+ 	double focusedValue_ = 0.0;	/* continuous mode: reference after a scan */
+ 	unsigned int changedFrames_ = 0;
++	std::vector<double> recent_;	/* the last values: is the picture still? */
++	unsigned int probeStage_ = 0, probeSteps_ = 0;
++	int32_t probeCentre_ = 0, probeDir_ = 0;
++	double probeValue_ = 0.0, probeNear_ = 0.0;
++	bool probeLost_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AOD: the display dozes (DOZE while SystemUI draws, DOZE_SUSPEND
+         between minutes) in the panel's own low-power mode, which keeps
+         showing its frame memory through system suspend -->
+    <bool name="doze_display_state_supported">true</bool>
+    <bool name="doze_suspend_display_state_supported">true</bool>
+
+    <!-- AOD brightness: the sensors HAL's doze brightness sensor, a bin of the
+         ambient light (0 below 35 lux, 1 above 50). drm_hwcomposer switches
+         the panel's doze to its bright level from brightness 0.05
+         (ro.vendor.hwc.drm.doze_bright_above): 2 -> 0.004 dim, 28 -> 0.106
+         bright. With manual brightness SystemUI caps it at the user's level. -->
+    <string name="doze_brightness_sensor_type" translatable="false">org.cezanne.sensor.doze_brightness</string>
+    <integer-array name="config_doze_brightness_sensor_to_brightness">
+        <item>2</item>
+        <item>28</item>
+    </integer-array>
+    <integer-array name="config_doze_brightness_sensor_to_scrim_opacity">
+        <item>0</item>
+        <item>0</item>
+    </integer-array>
+    <integer-array name="config_doze_brightness_sensor_to_wallpaper_scrim_opacity">
+        <item>0</item>
+        <item>0</item>
+    </integer-array>
+    <!-- Fingerprint: while a finger is on the spot the panel is in its FOD brightness
+         (hbm 2, whatever the level; drm_hwcomposer switches it with the frames that
+         have SystemUI's dim layer), and the dim layer keeps the rest of the screen at
+         its look (only during the touch: patches/lineage/frameworks/base).
+         Display brightness * 2047 (the keys; 0.8 = 1638 is the backlight's top, DBV
+         2047 ~500 nits, see display_port_0.xml; from 0.9 = 1842 the panel is in its
+         high brightness mode anyway), layer alpha for backlight level = key / 0.8:
+         255 * (1 - (500 * level / 2047 / 700)^(1 / 2.2)), the Arch port's formula with
+         700 nits for the FOD brightness (with 650 the screen went ~10 % brighter
+         during the touch, filmed). -->
+    <bool name="config_udfpsFrameworkDimming">true</bool>
+    <string-array name="config_udfpsDimmingBrightnessAlphaArray" translatable="false">
+        <item>10,234</item>
+        <item>16,228</item>
+        <item>28,221</item>
+        <item>48,211</item>
+        <item>80,200</item>
+        <item>128,186</item>
+        <item>200,171</item>
+        <item>320,151</item>
+        <item>480,130</item>
+        <item>640,112</item>
+        <item>800,97</item>
+        <item>1040,77</item>
+        <item>1280,59</item>
+        <item>1440,49</item>
+        <item>1638,36</item>
+        <item>1842,36</item>
+        <item>1843,0</item>
+        <item>2047,0</item>
+    </string-array>
+</resources>

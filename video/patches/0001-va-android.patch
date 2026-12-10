@@ -1,0 +1,44 @@
+--- a/src/av1_grain.c
++++ b/src/av1_grain.c
+@@ -379,6 +379,20 @@
+ 	return NULL;
+ }
+ 
++#ifdef __ANDROID__
++static const cpu_set_t *fg_pin;
++
++static void *fg_stripes_pinned(void *arg)
++{
++	if (fg_pin)
++		sched_setaffinity(0, sizeof(*fg_pin), fg_pin);
++	return fg_stripes(arg);
++}
++#define FG_THREAD_START fg_stripes_pinned
++#else
++#define FG_THREAD_START fg_stripes
++#endif
++
+ void cvd_av1_film_grain(struct cvd_surface *dst, const struct cvd_surface *src,
+ 			const VADecPictureParameterBufferAV1 *pp)
+ {
+@@ -464,14 +478,19 @@
+ 	big = fg_big_cpus();
+ 	if (big) {
+ 		pthread_attr_init(&attr);
++#ifdef __ANDROID__
++		/* bionic: no pthread_attr_setaffinity_np, the threads pin themselves */
++		fg_pin = big;
++#else
+ 		pthread_attr_setaffinity_np(&attr, sizeof(*big), big);
++#endif
+ 	}
+ 	/* helpers left to the scheduler start on the little cores: slower than one thread */
+ 	n = big ? (h + BLK - 1) / BLK / 8 : 1;
+ 	n = n < 1 ? 1 : n > FG_THREADS ? FG_THREADS : n;
+ 	for (i = 0; i < n; i++) {
+ 		job[i] = (struct fg_job){ &g, &dy, &sy, duv, suv, hi, w, h, cw, ch, n, i };
+-		if (i && pthread_create(&tid[i], big ? &attr : NULL, fg_stripes, &job[i]))
++		if (i && pthread_create(&tid[i], big ? &attr : NULL, FG_THREAD_START, &job[i]))
+ 			job[i].n = 0;		/* not started: done below */
+ 	}
+ 	fg_stripes(&job[0]);

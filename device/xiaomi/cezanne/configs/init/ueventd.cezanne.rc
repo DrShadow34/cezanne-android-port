@@ -1,0 +1,48 @@
+# like udev on Arch: load modules by modalias (modules.blocklist excepted)
+modalias_handling enabled
+firmware_directories /vendor/firmware/ /odm/firmware/
+
+# Wi-Fi on/off and NVRAM (written by the Wi-Fi HAL, user wifi)
+/dev/wmtWifi              0660   wifi       wifi
+# the Bluetooth HAL (user bluetooth) unblocks hci0 when it opens it
+/dev/rfkill               0660   root       bluetooth
+# SCP sensor hub: the sensors HAL (user system)
+/dev/hf_manager           0660   system     system
+# IR blaster (gpio-ir-tx, a module: it loads after the IR HAL's early-boot chown)
+/dev/lirc*                0660   system     system
+# GNSS DSP links (gps_drv_dl_v010): the GNSS HAL runs as gps
+/dev/gpsdl*               0660   gps        gps
+# the modem's AT port (cezanne_ccci WWAN port) for the radio HAL
+/dev/wwan0at0             0660   radio      radio
+# the modem's speech control (calls) for the audio HAL
+/dev/ccci_aud              0660   system     audio
+# panel HBM: LiveDisplay's sunlight enhancement (user system)
+/sys/devices/platform/soc/1400e000.dsi/1400e000.dsi.0 hbm 0664 system system
+/sys/devices/platform/soc/1400e000.dsi/1400e000.dsi.0 hbm_sync 0220 system system
+# colour scheme, DC dimming: CezanneParts (Settings > Display > Screen colours)
+/sys/devices/platform/soc/1400e000.dsi/1400e000.dsi.0 color_mode 0664 system system
+/sys/devices/platform/soc/1400e000.dsi/1400e000.dsi.0 dc_dimming 0664 system system
+/sys/devices/platform/soc/1400e000.dsi/1400e000.dsi.0 idle_ms 0664 system system
+# NFC controller (kernel nxpnfc-i2c) for the NXP NFC HAL
+/dev/nxp-nci 0660 nfc nfc
+# Bluetooth SCO data (kernel mtk-btsco) for the Bluetooth HAL
+/dev/btsco 0660 bluetooth bluetooth
+# touch controller: the fingerprint area wakes the system (sensors HAL)
+/sys/devices/platform/soc/11015000.i2c/i2c-0/0-005d fod_wake 0664 system system
+/sys/devices/platform/soc/11015000.i2c/i2c-0/0-005d double_tap_wake 0664 system system
+/sys/devices/platform/soc/11015000.i2c/i2c-0/0-005d single_tap_wake 0664 system system
+# UFS RPMB well-known LU (bsg/0:0:0:49476): teei_daemon serves the TEE's
+# RPMB on it; /dev/bsg/<h:c:t:l> as on Arch
+subsystem bsg
+    devname uevent_devname
+    dirname /dev
+# fingerprint: the HAL (user system) talks to the Goodix TA and the sensor
+/dev/teei_fp              0660   system     system
+# the TEE client device: the fingerprint HAL's Gatekeeper TA session (enrolment token)
+/dev/isee_tee0            0660   root       system
+/dev/goodix_fp            0660   system     system
+# cameras (cezanne_camsv capture nodes, sensors / lenses, the JPEG codecs):
+# the camera HAL (user cameraserver, group camera)
+/dev/media*               0660   system     camera
+/dev/video*               0660   system     camera
+/dev/v4l-subdev*          0660   system     camera

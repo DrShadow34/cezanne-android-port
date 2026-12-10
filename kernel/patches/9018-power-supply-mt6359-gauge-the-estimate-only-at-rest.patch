@@ -1,0 +1,97 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] power: supply: mt6359-gauge: the estimate only at rest
+
+The open-circuit estimate V - I*R is off by the cell's polarization while
+a current flows and for a while after; r_path (9015) holds only the fast
+part, learned from current steps. Charging at 0.37 A from a laptop port
+(the battery at 69 %, 4.07 V at rest) the estimate read 4.18 V = 80 %, and
+the level, pulled 1/128 towards it every 10 s below 0.4 A, ran ~6 points
+ahead: the 80 % charge limit stopped at ~74 %, and after the unplug the
+level fell back (78 % -> 71 % for 80 mAh drawn, 1 % = 42 mAh). Under a
+screen's 0.2-0.3 A the same pull went the other way.
+
+The level follows the coulomb counter now. The estimate corrects it after
+the battery has rested (under 50 mA on average, over windows of 1 s at
+least) for 30 min, and as before below 0.4 A near empty (under 15 %,
+discharging) and near full (over 90 %, charging, where the charger ends
+the charge).
+
+Android-only (android17-cezanne kernel/patches).
+---
+--- a/drivers/power/supply/mt6359-gauge.c
++++ b/drivers/power/supply/mt6359-gauge.c
+@@ -50,10 +50,23 @@
+ #define NTC_COMP_MOHM			10
+ 
+ #define GAUGE_INTERVAL			(10 * HZ)
+-/* weight of the OCV estimate per update: 1/32, about 5 min time constant */
++/* weight of the OCV estimate per update: 1/128 */
+ #define OCV_CORR_SHIFT			7
+ #define OCV_CORR_MAX_UA			400000
+ /*
++ * The estimate V - I*R is off by the cell's polarization while a current
++ * flows and for a while after: ~0.1 V high charging at 0.37 A (r_path holds
++ * the fast part only, learned from current steps), which pulled the level
++ * up some 6 points on a slow charge and down again after the unplug, and
++ * low under a screen's 0.2-0.3 A. So the level follows the counter, and
++ * the estimate only after the battery has rested (under 50 mA on average)
++ * for 30 min, near empty while discharging and near full while charging.
++ */
++#define REST_MAX_UA			50000
++#define REST_MIN_NS			(30ULL * 60 * NSEC_PER_SEC)
++#define CORR_LOW_PCT			15
++#define CORR_HIGH_PCT			90
++/*
+  * What the profile's resistance leaves out between the cell and where the
+  * voltage is measured (protection, connector, board), and the slower part
+  * of the cell's own: measured 202 mOhm in all at 75 % and 25 degrees C
+@@ -116,6 +129,9 @@
+ 	int r_path;		/* uOhm */
+ 	int prev_uv, prev_ua;
+ 	u64 prev_ns;
++	u64 rest_ns;		/* boottime since the battery is at rest */
++	u64 win_ns;		/* the window for the average current: start */
++	s64 win_nah;		/* and the charge counted in it */
+ 	s32 car_last;
+ 	s64 car_total;		/* uAh since probe */
+ 	s64 q;			/* uAh remaining */
+@@ -319,13 +335,37 @@
+ 
+ 	if (!g->valid) {
+ 		g->q = q_ocv;
++		g->rest_ns = now;
++		g->win_ns = now;
++		g->win_nah = 0;
+ 		g->valid = true;
+ 	} else {
+-		s64 dq = div_s64((s64)(car - g->car_last) * MT6359_CAR_LSB_NAH, 1000);
++		s64 dnah = (s64)(car - g->car_last) * MT6359_CAR_LSB_NAH;
++		s64 dq = div_s64(dnah, 1000);
++		s64 span = g->q_full - g->q_empty, above = g->q - g->q_empty;
++		bool corr;
++
++		/* the average current from the counter, over 1 s at least */
++		g->win_nah += dnah;
++		if (now - g->win_ns >= NSEC_PER_SEC) {
++			u64 us = div_u64(now - g->win_ns, NSEC_PER_USEC);
++
++			if (abs(div64_s64(g->win_nah * 3600000, us)) >= REST_MAX_UA)
++				g->rest_ns = now;
++			g->win_ns = now;
++			g->win_nah = 0;
++		}
++		corr = now - g->rest_ns >= REST_MIN_NS;
++		if (abs(g->curr_ua) < OCV_CORR_MAX_UA) {
++			if (g->curr_ua < 0 && above < div_s64(span * CORR_LOW_PCT, 100))
++				corr = true;
++			if (g->curr_ua > 0 && above > div_s64(span * CORR_HIGH_PCT, 100))
++				corr = true;
++		}
+ 
+ 		g->car_total += dq;
+ 		g->q += dq;
+-		if (abs(g->curr_ua) < OCV_CORR_MAX_UA)
++		if (corr)
+ 			g->q += (q_ocv - g->q) >> OCV_CORR_SHIFT;
+ 	}
+ 	g->car_last = car;

@@ -1,0 +1,229 @@
+# Stage 3 (2026-11-21): rules for the domains that were permissive, from
+# their denials over a boot, the camera, video, Bluetooth / NFC / hotspot
+# toggles, a face attempt (permissive.te, cezanne.te keep the "permissive"
+# lines until a round of use comes back without denials).
+
+# ---- the device's own daemons
+
+# all of them talk to init's property service
+set_prop(cezanne_modemd, vendor_cezanne_prop)
+set_prop(cezanne_script, vendor_cezanne_prop)
+set_prop(cezanne_script, vendor_cezanne_thermal_prop)
+get_prop(hal_thermal_default, vendor_cezanne_thermal_prop)
+get_prop(vendor_init, vendor_cezanne_thermal_prop)
+set_prop(cezanne_popupd, vendor_cezanne_prop)
+set_prop(vendor_modprobe, vendor_cezanne_prop)
+
+# cezanne-modemd: boots the modem (ccci), serves its file system from
+# /data/vendor/modem, makes the AT ports' ptys and links under /dev/radio
+allow cezanne_modemd self:capability { chown fowner };
+allow cezanne_modemd radio_device:chr_file rw_file_perms;
+allow cezanne_modemd radio_device:dir create_dir_perms;
+allow cezanne_modemd radio_device:lnk_file create_file_perms;
+allow cezanne_modemd device:dir { add_name write };
+type_transition cezanne_modemd device:dir radio_device "radio";
+allow cezanne_modemd devpts:chr_file { rw_file_perms setattr };
+allow cezanne_modemd sysfs:file rw_file_perms;
+allow cezanne_modemd sysfs_net:dir r_dir_perms;
+allow cezanne_modemd vendor_data_file:dir create_dir_perms;
+allow cezanne_modemd vendor_data_file:file create_file_perms;
+
+# cezanne-popupd: the pop-up camera's motor, its hall sensor through the
+# hub, a socket for the camera HAL
+allow cezanne_popupd sensors_device:chr_file rw_file_perms;
+allow cezanne_popupd socket_device:dir { add_name write remove_name };
+allow cezanne_popupd cezanne_popup_socket:sock_file { create setattr unlink };
+type_transition cezanne_popupd socket_device:sock_file cezanne_popup_socket "cezanne-popup";
+allow cezanne_popupd sysfs:dir r_dir_perms;
+allow cezanne_popupd sysfs:file rw_file_perms;
+allow cezanne_popupd vendor_data_file:file r_file_perms;
+
+# cezanne-dcharge: charge pump / QC over the power supplies and Type-C
+allow cezanne_charger sysfs:dir r_dir_perms;
+allow cezanne_charger sysfs:file rw_file_perms;
+r_dir_file(cezanne_charger, sysfs_batteryinfo)
+allow cezanne_charger sysfs_batteryinfo:file w_file_perms;
+r_dir_file(cezanne_charger, sysfs_typec)
+allow cezanne_charger cezanne_state_device:dir r_dir_perms;
+allow cezanne_charger cezanne_state_device:file rw_file_perms;
+
+# the TEE's normal-world daemon (teei_daemon, started by init.cezanne.tee.sh)
+# in the platform's tee domain (the one a vendor has for raw I/O: RPMB goes
+# through the UFS host's bsg node): the TEE's nodes, its storage in
+# /data/vendor
+domain_auto_trans(cezanne_script, tee_exec, tee)
+allow tee cezanne_script:fd use;
+allow tee self:capability sys_rawio;
+allow tee tee_device:chr_file rw_file_perms;
+allow tee cezanne_rpmb_device:dir r_dir_perms;
+allow tee cezanne_rpmb_device:chr_file rw_file_perms;
+allow tee sysfs:file r_file_perms;
+allow tee vendor_data_file:dir create_dir_perms;
+allow tee vendor_data_file:file create_file_perms;
+
+# init.cezanne.*.sh and cezanne-sensor-cal (root, started by init): the
+# modules of modules.load, amplifier firmware and calibration (tinymix),
+# the charger policy, the modem's and Wi-Fi's files out of the firmware
+# partitions (mounted read-only under /mnt/vendor), haptics, sensor
+# calibration into the hub, the TEE daemon's start, the thermal HAL's links
+allow cezanne_script self:capability { chown fowner net_admin sys_module };
+allow cezanne_script self:capability2 block_suspend;
+allow cezanne_script self:bluetooth_socket create_socket_perms_no_ioctl;
+allow cezanne_script vendor_file:system module_load;
+allow cezanne_script vendor_file:file { rx_file_perms execute_no_trans };
+allow cezanne_script vendor_toolbox_exec:file { rx_file_perms execute_no_trans };
+allow cezanne_script vendor_shell_exec:file { rx_file_perms execute_no_trans };
+allow cezanne_script audio_device:dir r_dir_perms;
+allow cezanne_script audio_device:chr_file rw_file_perms;
+allow cezanne_script cezanne_wifi_device:chr_file rw_file_perms;
+allow cezanne_script cezanne_i2c_device:chr_file rw_file_perms;
+allow cezanne_script sensors_device:chr_file rw_file_perms;
+allow cezanne_script block_device:dir r_dir_perms;
+allow cezanne_script cezanne_firmware_block_device:blk_file r_file_perms;
+allow cezanne_script mnt_vendor_file:dir r_dir_perms;
+allow cezanne_script unlabeled:dir r_dir_perms;
+allow cezanne_script unlabeled:file r_file_perms;
+allow cezanne_script device:dir { add_name remove_name write };
+allow cezanne_script cezanne_state_device:dir create_dir_perms;
+allow cezanne_script cezanne_state_device:file create_file_perms;
+allow cezanne_script cezanne_state_device:lnk_file create_file_perms;
+type_transition cezanne_script device:{ dir file lnk_file } cezanne_state_device;
+allow cezanne_script proc:file r_file_perms;
+allow cezanne_script proc_cmdline:file r_file_perms;
+allow cezanne_script sysfs:dir r_dir_perms;
+allow cezanne_script sysfs:file rw_file_perms;
+r_dir_file(cezanne_script, sysfs_android_usb)
+r_dir_file(cezanne_script, sysfs_batteryinfo)
+allow cezanne_script sysfs_batteryinfo:file w_file_perms;
+r_dir_file(cezanne_script, sysfs_cezanne_touch)
+r_dir_file(cezanne_script, sysfs_thermal)
+r_dir_file(cezanne_script, sysfs_typec)
+allow cezanne_script sysfs_mem_sleep:file rw_file_perms;
+allow cezanne_script sysfs_wake_lock:file rw_file_perms;
+# init.cezanne.idle.sh: reads cpuidle stateN (init writes them)
+r_dir_file(cezanne_script, sysfs_devices_system_cpu)
+allow cezanne_script vendor_data_file:dir create_dir_perms;
+allow cezanne_script vendor_data_file:file create_file_perms;
+
+# cezanne-bcb.sh (init, every boot): reads the BCB command in misc and
+# clears a stale "bootonce-bootloader" (AOSP's domain for vendor misc writes)
+allow vendor_misc_writer misc_block_device:blk_file rw_file_perms;
+allow vendor_misc_writer vendor_shell_exec:file rx_file_perms;
+allow vendor_misc_writer vendor_toolbox_exec:file { rx_file_perms execute_no_trans };
+allow vendor_misc_writer kmsg_device:chr_file w_file_perms;
+
+# modprobe's install commands of modules.load run the vendor shell
+allow vendor_modprobe vendor_shell_exec:file { rx_file_perms entrypoint };
+allow vendor_modprobe vendor_toolbox_exec:file { rx_file_perms execute_no_trans };
+
+# init mounts the firmware partitions for our scripts (init.cezanne.rc)
+allow init cezanne_firmware_block_device:blk_file r_file_perms;
+allow init mnt_vendor_file:dir mounton;
+
+# vendor init: what init.cezanne.rc writes
+allow vendor_init proc:file w_file_perms;
+allow vendor_init proc_sched:file w_file_perms;
+
+# ---- HALs
+
+# audio: the modem's speech control node
+allow hal_audio_default radio_device:chr_file { rw_file_perms map };
+allow hal_audio_default sysfs_wake_lock:file rw_file_perms;
+allow hal_audio_default self:capability2 block_suspend;
+allow hal_audio_default self:capability sys_nice;
+
+# Bluetooth: rfkill
+allow hal_bluetooth_default cezanne_rfkill_device:chr_file rw_file_perms;
+
+# camera (libcamera): the media graph, the flash LEDs, its tuning / state
+# directory, gralloc
+allow hal_camera_default video_device:dir r_dir_perms;
+allow hal_camera_default video_device:chr_file rw_file_perms;
+allow hal_camera_default self:capability sys_nice;
+hal_client_domain(hal_camera_default, hal_graphics_allocator)
+allow hal_camera_default sysfs:dir r_dir_perms;
+allow hal_camera_default sysfs:file r_file_perms;
+allow hal_camera_default sysfs_leds:dir r_dir_perms;
+allow hal_camera_default sysfs_leds:file rw_file_perms;
+allow hal_camera_default vendor_data_file:dir create_dir_perms;
+allow hal_camera_default vendor_data_file:file create_file_perms;
+unix_socket_connect(hal_camera_default, cezanne_popup, cezanne_popupd)
+dontaudit hal_camera_default { default_prop zygote_config_prop }:file r_file_perms;
+
+# face: the camera configuration it asks the camera service for
+get_prop(hal_face_default, camera_config_prop)
+dontaudit hal_face_default default_prop:file r_file_perms;
+
+# fingerprint: Goodix's node and the TEE's, the software KeyMint / gatekeeper
+# pair for its tokens' key, its templates
+allow hal_fingerprint_default cezanne_fp_device:chr_file rw_file_perms;
+allow hal_fingerprint_default tee_device:chr_file rw_file_perms;
+hal_client_domain(hal_fingerprint_default, hal_keymint)
+allow hal_fingerprint_default cezanne_gatekeeper_sharedsecret_service:service_manager find;
+binder_call(hal_fingerprint_default, hal_gatekeeper_default)
+binder_call(hal_fingerprint_default, hal_keymint_default)
+allow hal_fingerprint_default vendor_data_file:dir create_dir_perms;
+allow hal_fingerprint_default vendor_data_file:file create_file_perms;
+
+# NFC (NXP's HAL): its state files, its firmware version property
+allow hal_nfc_default vendor_data_file:dir create_dir_perms;
+allow hal_nfc_default vendor_data_file:file create_file_perms;
+set_prop(hal_nfc_default, vendor_nfc_prop)
+
+# radio HAL: the modem's AT ports (ptys of cezanne-modemd)
+allow hal_radio_default devpts:chr_file rw_file_perms;
+allow hal_radio_default radio_device:dir r_dir_perms;
+allow hal_radio_default radio_device:lnk_file r_file_perms;
+allow hal_radio_default radio_device:chr_file rw_file_perms;
+
+# vendor.cezanne.ai: the service starts its worker (CPython, the APU
+# runtime) and talks to it over a socket in /data/vendor/cezanne-ai; the
+# worker drives the APU through /dev/cezanne-apu and holds a wake lock
+# while a job runs
+allow cezanne_ai vendor_file:file { rx_file_perms execute_no_trans };
+allow cezanne_ai self:unix_stream_socket connectto;
+allow cezanne_ai vendor_data_file:dir create_dir_perms;
+allow cezanne_ai vendor_data_file:file create_file_perms;
+allow cezanne_ai vendor_data_file:sock_file create_file_perms;
+allow cezanne_ai cezanne_apu_device:chr_file { rw_file_perms map };
+allow cezanne_ai self:capability2 block_suspend;
+allow cezanne_ai sysfs_wake_lock:file rw_file_perms;
+allow cezanne_ai proc_overcommit_memory:file r_file_perms;
+
+# face: the GPU node's directory (gralloc buffers)
+allow hal_face_default gpu_device:dir r_dir_perms;
+
+# init's write of a sysfs file through /dev/thermal/tz-by-name: with
+# O_CREAT the kernel asks for "create" before it finds the file there
+dontaudit vendor_init device:file create;
+# (Bring-up builds: init.cezanne.rc's write of /data/adbroot/enabled is denied
+# to vendor init now; Lineage's type for it is not public. Rooted debugging
+# is then switched on in Developer options, or by WITH_ADB_INSECURE.)
+
+# radio HAL: the modem interface switch in the ccci driver's sysfs
+allow hal_radio_default sysfs:file rw_file_perms;
+# codec service: it lists /sys/class/video4linux for the decoder / encoder
+allow mediacodec sysfs:dir r_dir_perms;
+
+# GNSS HAL (the Arch receiver): the DSP's data links, its cache in
+# /data/vendor/gnss, a wake lock per session. A HAL may not use the network:
+# the orbit files are fetched by cezanne-gnss-orbits, which init starts
+# when the HAL changes vendor.cezanne.gnss.fetch.
+allow hal_gnss_default gnss_device:chr_file rw_file_perms;
+wakelock_use(hal_gnss_default)
+set_prop(hal_gnss_default, vendor_cezanne_prop)
+dontaudit hal_gnss_default self:{ tcp_socket udp_socket } create;
+
+type cezanne_gnss_orbits, domain;
+type cezanne_gnss_orbits_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(cezanne_gnss_orbits)
+net_domain(cezanne_gnss_orbits)
+allow cezanne_gnss_orbits vendor_data_file:dir create_dir_perms;
+allow cezanne_gnss_orbits vendor_data_file:file create_file_perms;
+allow hal_gnss_default vendor_data_file:dir create_dir_perms;
+allow hal_gnss_default vendor_data_file:file create_file_perms;
+# the modem's network interface (wwan0: sysfs_net since its genfscon): the
+# daemon's uevent trigger, the radio HAL's md_interface
+allow cezanne_modemd sysfs_net:file rw_file_perms;
+allow hal_radio_default sysfs_net:dir r_dir_perms;
+allow hal_radio_default sysfs_net:file rw_file_perms;

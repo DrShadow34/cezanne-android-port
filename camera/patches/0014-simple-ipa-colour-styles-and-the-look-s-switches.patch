@@ -1,0 +1,240 @@
+simple IPA: colour styles, and the look's switches as controls
+
+draft::ColourStyle (natural, vivid, classic, monochrome): saturation and
+contrast factors on top of the tuning file's, in Adjust. draft::
+LocalToneMapping and Sharpness scale the tone mapping and the
+sharpening (0: off); draft::NoiseReductionMode Off / Fast turns the noise
+thresholds off / on until changed (HighQuality stays one frame's request
+for the second pass).
+
+The noise thresholds grow by a factor a stop of gain now (0.5: with the
+square root of the gain, as the noise does): at the sensor's highest
+gains the additive rule left them far below the noise.
+
+A request's HighQuality reaches the frame before it, its own and the
+one after: the parameters are worked out while the debayer already
+takes the frame, and a still's second pass went to the frame after the
+still (the log said it ran; the photo had all its noise).
+
+Chroma in pure noise (every pixel unlike its neighbours, the sensor's
+highest gains in the dark): the neighbourhood's mean, as luma had it.
+
+With the noise reduction off (thresholds 0) the second pass took every
+pixel for an outlier and gave it its neighbourhood's mean: a blur. The
+pixels pass as they are then, sharpened beyond a small core.
+---
+diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+index e8472095..ce42930b 100644
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -40,6 +40,10 @@ int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ 	/* HighQuality: the debayer's second pass for that frame whatever the mode */
+ 	context.ctrlMap[&controls::draft::NoiseReductionMode] =
+ 		ControlInfo(controls::draft::NoiseReductionModeValues);
++	context.ctrlMap[&controls::draft::ColourStyle] =
++		ControlInfo(controls::draft::ColourStyleValues);
++	context.ctrlMap[&controls::draft::LocalToneMapping] = ControlInfo(0.0f, 2.0f, 1.0f);
++	context.ctrlMap[&controls::Sharpness] = ControlInfo(0.0f, 2.0f, 1.0f);
+ 
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, defaultGamma_);
+@@ -60,17 +64,36 @@ int Adjust::configure(IPAContext &context,
+ 						     : std::optional<float>();
+ 	context.activeState.knobs.saturation = std::optional<float>();
+ 
++	style_ = 0;
++	toneScale_ = sharpenScale_ = 1.0f;
++	noiseReduction_ = true;
++
+ 	return 0;
+ }
+ 
+ void Adjust::queueRequest(typename Module::Context &context,
+-			  [[maybe_unused]] const uint32_t frame,
++			  const uint32_t frame,
+ 			  typename Module::FrameContext &frameContext,
+ 			  const ControlList &controls)
+ {
+ 	const auto &nr = controls.get(controls::draft::NoiseReductionMode);
+ 	frameContext.highQuality = nr.has_value() &&
+ 				   nr.value() == controls::draft::NoiseReductionModeHighQuality;
++	if (frameContext.highQuality)
++		highQualityFrame_ = frame;
++	/* Off / Fast stay until changed; HighQuality is that frame's only */
++	if (nr.has_value() && !frameContext.highQuality)
++		noiseReduction_ = nr.value() != controls::draft::NoiseReductionModeOff;
++
++	const auto &style = controls.get(controls::draft::ColourStyle);
++	if (style.has_value())
++		style_ = std::clamp(style.value(), 0, 3);
++	const auto &tone = controls.get(controls::draft::LocalToneMapping);
++	if (tone.has_value())
++		toneScale_ = tone.value();
++	const auto &sharpness = controls.get(controls::Sharpness);
++	if (sharpness.has_value())
++		sharpenScale_ = sharpness.value();
+ 
+ 	const auto &gamma = controls.get(controls::Gamma);
+ 	if (gamma.has_value()) {
+@@ -121,14 +144,20 @@ void Adjust::prepare(IPAContext &context,
+ 	frameContext.gamma = context.activeState.knobs.gamma;
+ 	frameContext.contrast = context.activeState.knobs.contrast;
+ 
++	/* the styles: natural, vivid, classic, monochrome */
++	static constexpr float kStyleSaturation[] = { 1.0f, 1.25f, 0.8f, 0.0f };
++	static constexpr float kStyleContrast[] = { 1.0f, 1.08f, 0.92f, 1.05f };
++
+ 	auto &saturation = context.activeState.knobs.saturation;
+-	if (context.ccmEnabled && saturation) {
+-		applySaturation(context.activeState.combinedMatrix, saturation.value());
+-		frameContext.saturation = saturation;
++	const float styled = saturation.value_or(kDefaultSaturation) * kStyleSaturation[style_];
++	if (context.ccmEnabled && (saturation || style_)) {
++		applySaturation(context.activeState.combinedMatrix, styled);
++		frameContext.saturation = styled;
+ 	}
+ 
+ 	params->gamma = 1.0 / context.activeState.knobs.gamma;
+-	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
++	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast) *
++			       kStyleContrast[style_];
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
+ 
+ 	/*
+@@ -136,11 +165,25 @@ void Adjust::prepare(IPAContext &context,
+ 	 * of what is left (a tenth less a stop, down to half).
+ 	 */
+ 	const float stops = std::log2(std::max(1.0, context.activeState.agc.again));
+-	params->localTone = localTone_;
+-	params->nrLuma = nrLuma_[0] + nrLuma_[1] * stops;
+-	params->nrChroma = nrChroma_[0] + nrChroma_[1] * stops;
+-	params->sharpen = sharpen_ * std::max(0.5f, 1.0f - 0.1f * stops);
+-	params->highQuality = frameContext.highQuality;
++	params->localTone = localTone_ * toneScale_;
++	/*
++	 * ... by a factor a stop (0.5: as the noise itself, with the square
++	 * root of the gain; adding a little a stop left the noise at the
++	 * sensor's highest gains far above the thresholds, untouched)
++	 */
++	params->nrLuma = noiseReduction_
++			       ? std::min(0.4f, nrLuma_[0] * std::exp2(nrLuma_[1] * stops)) : 0.0f;
++	params->nrChroma = noiseReduction_
++				 ? std::min(0.6f, nrChroma_[0] * std::exp2(nrChroma_[1] * stops)) : 0.0f;
++	params->sharpen = sharpen_ * sharpenScale_ * std::max(0.5f, 1.0f - 0.1f * stops);
++	/*
++	 * The parameters are worked out while the debayer already takes the
++	 * frame: a frame runs with those of the one before as often as with
++	 * its own, and a still's second pass went to the frame after it. So
++	 * the frame before the request's, its own and the one after ask.
++	 */
++	params->highQuality = highQualityFrame_ != UINT32_MAX && frame + 1 >= highQualityFrame_ &&
++			      frame <= highQualityFrame_ + 1;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+index c0989cd3..467ec199 100644
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -49,13 +49,20 @@ private:
+ 	float defaultContrast_ = 1.0f;
+ 	/*
+ 	 * "enhance" of the tuning file: local tone mapping, noise reduction
+-	 * thresholds at gain 1 and what a doubling of the gain adds,
+-	 * sharpening
++	 * thresholds at gain 1 and the power of two they grow by with a
++	 * doubling of the gain, sharpening
+ 	 */
+ 	float localTone_ = 0.2f;
+-	float nrLuma_[2] = { 0.016f, 0.008f };
+-	float nrChroma_[2] = { 0.040f, 0.015f };
++	float nrLuma_[2] = { 0.016f, 0.5f };
++	float nrChroma_[2] = { 0.040f, 0.5f };
+ 	float sharpen_ = 0.7f;
++	/* what the requests asked for: the style, and scales of the above */
++	int32_t style_ = 0;
++	float toneScale_ = 1.0f;
++	float sharpenScale_ = 1.0f;
++	bool noiseReduction_ = true;
++	/* the last request that asked for the second pass */
++	uint32_t highQualityFrame_ = UINT32_MAX;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/libcamera/control_ids_draft.yaml b/src/libcamera/control_ids_draft.yaml
+index 03309eea..6bfd52a5 100644
+--- a/src/libcamera/control_ids_draft.yaml
++++ b/src/libcamera/control_ids_draft.yaml
+@@ -294,4 +294,31 @@ controls:
+         Currently identical to ANDROID_STATISTICS_FACE_IDS.
+       size: [n]
+ 
++  - ColourStyle:
++      type: int32_t
++      direction: inout
++      description: |
++        The look of the picture, as the simple IPA's Adjust algorithm renders
++        it on top of the tuning file's saturation and contrast.
++      enum:
++        - name: ColourStyleNatural
++          value: 0
++          description: The tuning file's colours.
++        - name: ColourStyleVivid
++          value: 1
++          description: More saturation, a little more contrast.
++        - name: ColourStyleClassic
++          value: 2
++          description: Less saturation and contrast.
++        - name: ColourStyleMonochrome
++          value: 3
++          description: No colour.
++
++  - LocalToneMapping:
++      type: float
++      direction: inout
++      description: |
++        Strength of the local tone mapping relative to the tuning file's
++        (1.0); 0.0 turns it off.
++
+ ...
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index de6240b1..e5b5bc8d 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -887,6 +887,7 @@ float weight(float d, float t)
+ 	vec3 v = texture(src, uv + o).rgb; \
+ 	float yd = dot(v, W); \
+ 	blur += yd; \
++	cmean += v - yd; \
+ 	float w = weight(yd - y, tl); \
+ 	ysum += w * yd; \
+ 	ywsum += w; \
+@@ -901,11 +902,13 @@ void main()
+ 	float y = dot(c, W);
+ 
+ 	float shadow = 1.6 - y;
+-	float tl = max(strength.x * shadow, 0.0005);
++	/* noise reduction off (0): the pixels as they are, sharpened beyond a small core */
++	float tl = strength.x > 0.0 ? strength.x * shadow : 0.01;
+ 	float tc = max(strength.y * shadow, 0.0005);
+ 
+ 	float ysum = y, ywsum = 1.0, lo = y, hi = y, blur = 0.0;
+ 	vec3 csum = (c - y) * 0.5;
++	vec3 cmean = vec3(0.0);
+ 	float cwsum = 0.5;
+ 	NEAR(vec2(px.x, 0.0))
+ 	NEAR(vec2(-px.x, 0.0))
+@@ -917,8 +920,11 @@ void main()
+ 	FAR(vec2(-1.5, -1.5) * px)
+ 
+ 	/* a pixel like none of its eight: an outlier, not a detail; the others' mean */
+-	float ynr = mix(blur * 0.25, ysum / ywsum, clamp((ywsum - 1.0) * 2.0, 0.0, 1.0));
+-	vec3 chroma = csum / cwsum;
++	float ynr = strength.x > 0.0
++		? mix(blur * 0.25, ysum / ywsum, clamp((ywsum - 1.0) * 2.0, 0.0, 1.0)) : y;
++	/* ... and its colour: in pure noise (the highest gains in the dark) every pixel is one */
++	vec3 chroma = strength.y > 0.0
++		? mix(cmean * 0.25, csum / cwsum, clamp(cwsum - 0.5, 0.0, 1.0)) : c - y;
+ 
+ 	float detail = ynr - blur * 0.25;
+ 	detail = sign(detail) * max(abs(detail) - tl, 0.0);

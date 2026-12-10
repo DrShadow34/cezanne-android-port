@@ -1,0 +1,81 @@
+Subject: camera: dw9719: wait for the chip before a new position
+
+While the chip moves the lens under its ringing control (STATUS BUSY) it
+ignores writes of a new position. The resume ramped the lens up in steps
+of 16 codes a millisecond apart, most of them ignored, stopped a step
+below the position (val < current_focus), and the first position set
+after it was ignored as well: read back from the chip (DW9800K, IMX682),
+the old code stood for half a second after a stream started while the
+autofocus measured what it took for its scan's first position, and a
+focus kept from the stream before came back out of focus.
+
+A position is written once the chip is not busy (100 ms at most), and
+the resume restores the position with one move.
+
+Android-only (android17-cezanne kernel/driver-patches), applied to
+cezanne-linux-port's linux/ tree before the package build.
+---
+--- a/drivers/camera/dw9719.c	2026-11-20 12:13:35.324814354 +0100
++++ b/drivers/camera/dw9719.c	2026-11-20 12:13:35.355405398 +0100
+@@ -55,6 +55,7 @@
+ 
+ #define DW9719_STATUS			CCI_REG16(5)
+ #define DW9719_STATUS_BUSY		BIT(0)
++#define DW9719_STATUS_BYTE		CCI_REG8(5)
+ 
+ #define DW9719_MODE			CCI_REG8(6)
+ #define DW9719_MODE_SAC_SHIFT		4
+@@ -228,6 +229,22 @@ static int dw9719_t_focus_abs(struct dw9
+ {
+ 	u32 reg = dw9719->model == DW9718S ? DW9718S_VCM_CURRENT
+ 					   : DW9719_VCM_CURRENT;
++	u64 status;
++	int tries;
++
++	/*
++	 * While the chip moves the lens (BUSY, ringing control) it ignores a
++	 * new position: wait for the move before, 100 ms at most.
++	 */
++	if (dw9719->model != DW9718S) {
++		for (tries = 0; tries < 100; tries++) {
++			if (cci_read(dw9719->regmap, DW9719_STATUS_BYTE, &status, NULL) ||
++			    !(status & DW9719_STATUS_BUSY))
++				break;
++			usleep_range(1000, 1200);
++		}
++	}
++
+ 	return cci_write(dw9719->regmap, reg, value, NULL);
+ }
+ 
+@@ -284,20 +301,21 @@ static int dw9719_resume(struct device *
+ 	struct dw9719_device *dw9719 = to_dw9719_device(sd);
+ 	int current_focus = dw9719->ctrls.focus->val;
+ 	int ret;
+-	int val;
+ 
+ 	ret = dw9719_power_up(dw9719, false);
+ 	if (ret)
+ 		return ret;
+ 
+-	for (val = current_focus % DW9719_CTRL_STEPS; val < current_focus;
+-	     val += DW9719_CTRL_STEPS) {
+-		ret = dw9719_t_focus_abs(dw9719, val);
+-		if (ret)
+-			goto err_power_down;
+-
+-		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
+-	}
++	/*
++	 * Back to the position the lens had, which nobody else writes (to the
++	 * control framework it never changed), in one move: the chip's ringing
++	 * control lands it softly, and a ramp of steps a millisecond apart was
++	 * mostly ignored (BUSY), as was the first position set after it.
++	 */
++	usleep_range(2000, 2500);
++	ret = dw9719_t_focus_abs(dw9719, current_focus);
++	if (ret)
++		goto err_power_down;
+ 
+ 	return 0;
+ 

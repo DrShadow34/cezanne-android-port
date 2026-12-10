@@ -1,0 +1,76 @@
+GPU debayer: exact texel sampling, 2x2 binning from a scale of 2
+
+Scaled output (1.2 for a 4K stream from the IMX682's binned frame): on
+some rows the sample position lies on a texel edge, the texture read and
+the Bayer site worked out from floor() disagreed, and the row came out in
+a wrong colour (thin magenta / green lines in the preview). Every sample
+now goes to the centre of the pixel it falls into.
+
+Scaled down by 2 or more the interpolation at one site of each quad left
+three of four samples unused: grain and jagged edges (the preview of
+1080p video and below). There the quad itself is the pixel: its red, the
+mean of its greens, its blue; at exactly 2 a 2x2 binning.
+---
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -33,7 +33,8 @@
+ uniform vec2            tex_size;
+ uniform vec2            tex_bayer_first_red;
+ uniform float           stride_factor;
+-/** 1.0: snap every sample to the same site of its 2x2 Bayer quad */
++/** 1.0: snap every sample to the same site of its 2x2 Bayer quad; 2.0: the
++ *  quad's own red, greens and blue instead of an interpolation there */
+ uniform float           snap;
+ /** lens distortion, output -> raw (simple IPA's Lens algorithm) */
+ uniform float           distortion;
+@@ -177,6 +178,18 @@
+         c = vec4(t.x * stride_factor, t.y, p + 0.5);
+         xc = c.x + vec4(-2.0 * tex_step.x, -tex_step.x, tex_step.x, 2.0 * tex_step.x);
+         yc = c.y + vec4(-2.0 * tex_step.y, -tex_step.y, tex_step.y, 2.0 * tex_step.y);
++    } else {
++        /*
++         * The pixel the position falls into, at its exact texel centre:
++         * scaled (1.2 for a 4K stream) some rows' positions lie on a
++         * texel edge, where the texture read and the Bayer site worked
++         * out from floor() disagreed: single lines in a wrong colour.
++         */
++        vec2 p = floor(c.zw);
++        vec2 t = (p - tex_bayer_first_red + 0.5) / tex_size;
++        c = vec4(t.x * stride_factor, t.y, p + 0.5);
++        xc = c.x + vec4(-2.0 * tex_step.x, -tex_step.x, tex_step.x, 2.0 * tex_step.x);
++        yc = c.y + vec4(-2.0 * tex_step.y, -tex_step.y, tex_step.y, 2.0 * tex_step.y);
+     }
+ 
+     if (distortion > 0.5) {
+@@ -196,7 +209,13 @@
+                   f.y);
+         lscPos = p;
+     } else {
+-        rgb = demosaic(c, xc, yc);
++        if (snap > 1.5)
++            /* c is the quad's red site */
++            rgb = vec3(fetch(c.x, c.y),
++                       0.5 * (fetch(xc[2], c.y) + fetch(c.x, yc[2])),
++                       fetch(xc[2], yc[2]));
++        else
++            rgb = demosaic(c, xc, yc);
+         lscPos = c.zw - tex_bayer_first_red - 0.5;
+     }
+ 
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -501,7 +501,14 @@
+ 	 * interpolated colours differ slightly: colour stripes beating at
+ 	 * 1 / (1 - frac(scale / 2)) pixels (every 9 for the ultrawide).
+ 	 */
++	/*
++	 * Scaled down by 2 or more: the quad itself is the pixel (its red,
++	 * the mean of its greens, its blue): at exactly 2 a 2x2 binning that
++	 * uses every sample, where the interpolation at one site of the quad
++	 * left three of four unused (a grainy, jagged picture).
++	 */
+ 	glUniform1f(textureUniformSnap_,
++		    outputSize_.width * 2 <= nativeOutputSize_.width ? 2.0f :
+ 		    outputSize_.width * 3 <= nativeOutputSize_.width * 2 ? 1.0f : 0.0f);
+ 
+ 	/* lens distortion (output -> raw, in raw pixels) */

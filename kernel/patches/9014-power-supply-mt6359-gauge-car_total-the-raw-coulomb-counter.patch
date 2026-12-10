@@ -1,0 +1,50 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] power: supply: mt6359-gauge: car_total, the raw coulomb counter
+
+sysfs car_total on the gauge device: the counted charge in uAh since the
+probe, latched from the hardware at every read. For measuring standby
+currents (the charge estimate is OCV-corrected around every suspend).
+
+Android-only (android17-cezanne kernel/patches).
+---
+--- a/drivers/power/supply/mt6359-gauge.c	2026-11-17 18:46:40.070075681 +0100
++++ b/drivers/power/supply/mt6359-gauge.c	2026-11-17 18:46:54.088749218 +0100
+@@ -577,6 +577,26 @@ static int gauge_parse_profile(struct mt
+ 	return 0;
+ }
+ 
++/*
++ * The coulomb counter's running total in uAh since the probe, read from the
++ * hardware at every access (it counts through suspend). charge_counter /
++ * charge_now are the charge estimate, which the OCV correction moves by
++ * tens of mAh around a suspend: no use for measuring a standby current.
++ */
++static ssize_t car_total_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct mt6359_gauge *g = dev_get_drvdata(dev);
++	s64 v;
++
++	mutex_lock(&g->lock);
++	gauge_update(g);
++	v = g->car_total;
++	mutex_unlock(&g->lock);
++	return sysfs_emit(buf, "%lld\n", v);
++}
++static DEVICE_ATTR_RO(car_total);
++
+ static int mt6359_gauge_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -633,6 +653,11 @@ static int mt6359_gauge_probe(struct pla
+ 	if (IS_ERR(g->psy))
+ 		return dev_err_probe(dev, PTR_ERR(g->psy), "register\n");
+ 
++	platform_set_drvdata(pdev, g);
++	ret = device_create_file(dev, &dev_attr_car_total);
++	if (ret)
++		dev_warn(dev, "car_total: %d\n", ret);
++
+ 	queue_delayed_work(system_freezable_wq, &g->work, GAUGE_INTERVAL);
+ 
+ 	dev_info(dev, "%d mV, %d mA, %d.%d C, %d%%\n", g->volt_uv / 1000,

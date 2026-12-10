@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 23:00:00 +0100
+Subject: [PATCH] Encoder: the framerate from the mean of the last frames
+
+The framerate the driver is told followed every pair of neighbouring
+frames: a camera whose frames jitter read as 60 .. 120 fps now and then,
+the driver cut its per-frame budget accordingly, and a 4K recording began
+with a second at QP 51 (blocks) and kept swinging.
+---
+diff --git a/components/EncodeComponent.cpp b/components/EncodeComponent.cpp
+--- a/components/EncodeComponent.cpp	2026-11-17 22:55:50.364079023 +0100
++++ b/components/EncodeComponent.cpp	2026-11-17 22:55:50.373600077 +0100
+@@ -764,11 +764,22 @@
+         mInputLayout = std::move(*inputLayout);
+     }
+ 
+-    // Dynamically adjust framerate based on the frame's timestamp if required.
++    // Dynamically adjust framerate based on the frames' timestamps if required: the mean rate
++    // of the last frames. (From two neighbours alone a camera's jitter, two frames 8 ms apart,
++    // read as 120 fps: the driver's per-frame budget fell to a quarter and the first second of
++    // a 4K recording was coded at QP 51.)
+     constexpr int64_t kMaxFramerateDiff = 5;
++    constexpr size_t kFramerateWindow = 16;
+     if (mLastFrameTime && (timestamp > *mLastFrameTime)) {
++        mRecentFrameTimes.push_back(timestamp);
++        if (mRecentFrameTimes.size() > kFramerateWindow) mRecentFrameTimes.pop_front();
++    } else {
++        mRecentFrameTimes.assign(1, timestamp);
++    }
++    if (mRecentFrameTimes.size() >= kFramerateWindow / 2) {
++        const double span = static_cast<double>(mRecentFrameTimes.back() - mRecentFrameTimes.front());
+         int64_t newFramerate = std::max(
+-                static_cast<int64_t>(std::round(1000000.0 / (timestamp - *mLastFrameTime))),
++                static_cast<int64_t>(std::round(1000000.0 * (mRecentFrameTimes.size() - 1) / span)),
+                 static_cast<int64_t>(1LL));
+         // Clients using input surface may exceed the maximum allowed framerate for the given
+         // profile. One of such examples is android.media.codec.cts.MediaCodecTest#testAbruptStop.
+diff --git a/components/include/v4l2_codec2/components/EncodeComponent.h b/components/include/v4l2_codec2/components/EncodeComponent.h
+--- a/components/include/v4l2_codec2/components/EncodeComponent.h	2026-11-17 22:55:50.364404384 +0100
++++ b/components/include/v4l2_codec2/components/EncodeComponent.h	2026-11-17 22:55:50.373928109 +0100
+@@ -8,6 +8,7 @@
+ #include <atomic>
+ #include <limits>
+ #include <memory>
++#include <deque>
+ #include <optional>
+ #include <unordered_map>
+ #include <vector>
+@@ -169,6 +170,8 @@
+     uint32_t mMaxFramerate = std::numeric_limits<uint32_t>::max();
+     // The timestamp of the last frame encoded, used to dynamically adjust the framerate.
+     std::optional<int64_t> mLastFrameTime;
++    // Timestamps of the last frames, for the framerate the encoder is told.
++    std::deque<int64_t> mRecentFrameTimes;
+ 
+     // Whether we need to extract and submit CSD (codec-specific data, e.g. H.264 SPS).
+     bool mExtractCSD = false;

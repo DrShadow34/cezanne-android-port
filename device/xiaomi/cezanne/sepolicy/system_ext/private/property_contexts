@@ -1,0 +1,5 @@
+# The camcorder profile file MediaProfiles reads in every process (set by
+# init from Settings > System > Camera video, init.cezanne.rc): readable as
+# the other media configuration choices are; default_prop is not, for apps.
+media.settings.xml      u:object_r:media_variant_prop:s0 exact string
+persist.cezanne.        u:object_r:cezanne_settings_prop:s0

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 03:30:00 +0100
+Subject: [PATCH] wifi: AP interface from the driver's mode control node
+
+The hotspot failed with "Failed to add interface: wlan1 NOT_SUPPORTED": the
+HAL library here (the fallback one) cannot create interfaces. MediaTek's
+gen4m driver makes its AP interface itself when "AP" is written to
+/dev/wmtWifi (ap0 replaces the P2P interfaces; "P2P" brings them back).
+
+ro.vendor.wifi.ap_mode_ctrl names that node; used when the library's
+create / delete fails. The interface's name comes from
+ro.vendor.wifi.sap.interface as before.
+---
+diff -urp a/wifi/aidl/default/wifi_chip.cpp b/wifi/aidl/default/wifi_chip.cpp
+--- a/wifi/aidl/default/wifi_chip.cpp	2026-11-17 02:22:52.973837777 +0100
++++ b/wifi/aidl/default/wifi_chip.cpp	2026-11-17 02:23:08.366971570 +0100
+@@ -792,10 +792,39 @@ std::pair<std::vector<uint8_t>, ndk::Sco
+     return {firmware_dump, ndk::ScopedAStatus::ok()};
+ }
+ 
++// A driver that makes its own AP interface when a mode word is written to its
++// control node (MediaTek gen4m: "AP" to /dev/wmtWifi gives ap0 in place of
++// the P2P interfaces, "P2P" brings those back), for a HAL library that cannot
++// create interfaces. ro.vendor.wifi.ap_mode_ctrl names the node; the AP
++// interface's name is ro.vendor.wifi.sap.interface.
++static bool setDriverApMode(const std::string& ifname, bool ap) {
++    std::array<char, PROPERTY_VALUE_MAX> path;
++    if (property_get("ro.vendor.wifi.ap_mode_ctrl", path.data(), nullptr) == 0) {
++        return false;
++    }
++    const char* mode = ap ? "AP" : "P2P";
++    ::android::base::unique_fd fd(TEMP_FAILURE_RETRY(open(path.data(), O_WRONLY | O_CLOEXEC)));
++    if (fd.get() < 0 || TEMP_FAILURE_RETRY(write(fd.get(), mode, strlen(mode))) < 0) {
++        PLOG(ERROR) << "Failed to write " << mode << " to " << path.data();
++        return false;
++    }
++    for (int i = 0; i < 40; i++) {
++        if ((if_nametoindex(ifname.c_str()) != 0) == ap) {
++            return true;
++        }
++        usleep(50 * 1000);
++    }
++    LOG(ERROR) << "Interface " << ifname << (ap ? " did not appear" : " is still there");
++    return false;
++}
++
+ ndk::ScopedAStatus WifiChip::createVirtualApInterface(const std::string& apVirtIf) {
+     legacy_hal::wifi_error legacy_status;
+     legacy_status = legacy_hal_.lock()->createVirtualInterface(
+             apVirtIf, aidl_struct_util::convertAidlIfaceTypeToLegacy(IfaceType::AP));
++    if (legacy_status != legacy_hal::WIFI_SUCCESS && setDriverApMode(apVirtIf, true)) {
++        return ndk::ScopedAStatus::ok();
++    }
+     if (legacy_status != legacy_hal::WIFI_SUCCESS) {
+         LOG(ERROR) << "Failed to add interface: " << apVirtIf << " "
+                    << legacyErrorToString(legacy_status);
+@@ -1960,6 +1989,9 @@ void WifiChip::deleteApIface(const std::
+ 
+     // No bridged AP case, delete AP iface
+     legacy_hal::wifi_error legacy_status = legacy_hal_.lock()->deleteVirtualInterface(if_name);
++    if (if_nametoindex(if_name.c_str()) != 0 && setDriverApMode(if_name, false)) {
++        return;
++    }
+     if (legacy_status != legacy_hal::WIFI_SUCCESS) {
+         LOG(ERROR) << "Failed to remove interface: " << if_name << " "
+                    << legacyErrorToString(legacy_status);

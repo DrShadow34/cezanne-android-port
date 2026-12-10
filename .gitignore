@@ -1,0 +1,8 @@
+# build outputs and local scratch
+out/
+*.img
+*.img.zst
+*.zip
+/tmp/
+# this machine: build PC, paths (scripts/env.sh)
+/scripts/local.env

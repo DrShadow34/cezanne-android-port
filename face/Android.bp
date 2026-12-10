@@ -1,0 +1,49 @@
+// Face unlock's prebuilts (face/fetch-face.sh; copied next to lib64/,
+// include/ and etc/ by scripts/sync-tree.sh): ONNX Runtime 1.20.0 for
+// Android (MIT), the OpenCV zoo's YuNet (MIT) and SFace (Apache 2.0), and
+// Silent-Face-Anti-Spoofing's two MiniFASNets (Apache 2.0) as ONNX.
+
+cc_prebuilt_library_shared {
+    name: "libonnxruntime",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["lib64/libonnxruntime.so"],
+    export_include_dirs: ["include"],
+    strip: {
+        none: true,
+    },
+    // NDK build (libc, libm, libdl, liblog)
+    check_elf_files: false,
+}
+
+prebuilt_etc {
+    name: "cezanne-face-yunet",
+    vendor: true,
+    src: "etc/face_detection_yunet.onnx",
+    filename: "face_detection_yunet.onnx",
+    sub_dir: "cezanne-face",
+}
+
+prebuilt_etc {
+    name: "cezanne-face-sface",
+    vendor: true,
+    src: "etc/face_recognition_sface.onnx",
+    filename: "face_recognition_sface.onnx",
+    sub_dir: "cezanne-face",
+}
+
+prebuilt_etc {
+    name: "cezanne-face-liveness-v2",
+    vendor: true,
+    src: "etc/face_liveness_v2.onnx",
+    filename: "face_liveness_v2.onnx",
+    sub_dir: "cezanne-face",
+}
+
+prebuilt_etc {
+    name: "cezanne-face-liveness-v1se",
+    vendor: true,
+    src: "etc/face_liveness_v1se.onnx",
+    filename: "face_liveness_v1se.onnx",
+    sub_dir: "cezanne-face",
+}

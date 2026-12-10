@@ -1,0 +1,17 @@
+// Direct (charge pump) charging from USB PD PPS adapters and QC 9 V / QC 3
+// handling, from the Arch port (cezanne-dcharge.c); started by init, works
+// with init.cezanne.charger.sh (the MT6360 policy) through RUNDIR's files
+cc_binary {
+    name: "cezanne-dcharge",
+    vendor: true,
+    srcs: ["cezanne-dcharge.c"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        // the Arch build has no -Wextra (signal handler / thread arguments)
+        "-Wno-unused-parameter",
+        "-DRUNDIR=\"/dev/cezanne-charger\"",
+        "-DCHG_SETUP=\"/vendor/bin/sh /vendor/bin/init.cezanne.charger.sh once\"",
+    ],
+}

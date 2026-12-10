@@ -1,0 +1,129 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 14:30:00 +0100
+Subject: [PATCH] audio: primary streams paced by the device
+
+StreamPrimary paces its pipe-backed streams against the system clock for
+the emulator (b/302587331) and, whenever a stream is behind, skips the
+next transfer: a capture buffer becomes silence, a playback buffer is
+dropped. A real ALSA device drifts against the system clock, so on the
+Redmi K30 Ultra every recording lost one 4096-frame buffer (85 ms of
+zeros) every ~0.7 s. Simply skipping that pacing is no answer either: the
+pipe's reads pad with silence and its writes drop what does not fit, and
+a 4 s recording came out as 15 min of silence.
+
+With ro.vendor.audio.primary.hw_paced, StreamAlsaMonoPipe::transfer waits
+for the I/O thread instead (a read until the pipe holds the frames, a
+write until it has room, at most two buffers' time), so the stream runs at
+the device's clock, and StreamPrimary skips the emulator pacing.
+
+---
+diff --git a/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp b/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
+index 3738f30..0cfc7b1 100644
+--- a/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
++++ b/audio/aidl/default/alsa/StreamAlsaMonoPipe.cpp
+@@ -15,9 +15,14 @@
+  */
+ 
+ #define LOG_TAG "AHAL_StreamAlsaMonoPipe"
++#include <unistd.h>
++
++#include <algorithm>
++
+ #include <Log.h>
+ 
+ #include <media/AidlConversionCppNdk.h>
++#include <utils/SystemClock.h>
+ 
+ #include "core-impl/StreamAlsaMonoPipe.h"
+ 
+@@ -115,6 +120,18 @@ StreamAlsaMonoPipe::~StreamAlsaMonoPipe() {
+         const size_t i = 0;  // For the input case, only support a single device.
+         LOG(VERBOSE) << __func__ << ": reading from sink " << i;
+         ssize_t framesRead = mSources[i]->read(buffer, frameCount);
++        if (mPacedByDevice) {
++            // up to two buffers' time for the I/O thread to deliver the rest
++            const int64_t deadlineNs = ::android::uptimeNanos() + 2 * framesToNs(frameCount);
++            while (framesRead >= 0 && static_cast<size_t>(framesRead) < frameCount &&
++                   ::android::uptimeNanos() < deadlineNs) {
++                usleep(std::max<int64_t>(framesToNs(frameCount - framesRead) / 1000, 1000));
++                const ssize_t more =
++                        mSources[i]->read(static_cast<char*>(buffer) + framesRead * mFrameSizeBytes,
++                                          frameCount - framesRead);
++                framesRead = more < 0 ? more : framesRead + more;
++            }
++        }
+         LOG_IF(FATAL, framesRead < 0) << "Error reading from the pipe: " << framesRead;
+         if (ssize_t framesMissing = static_cast<ssize_t>(frameCount) - framesRead;
+             framesMissing > 0) {
+@@ -128,6 +145,16 @@ StreamAlsaMonoPipe::~StreamAlsaMonoPipe() {
+         alsa::applyGain(buffer, mGain, bytesToTransfer, mConfig.value().format, mConfig->channels);
+         for (size_t i = 0; i < mAlsaDeviceProxies.size(); ++i) {
+             LOG(VERBOSE) << __func__ << ": writing into sink " << i;
++            if (mPacedByDevice) {
++                // up to two buffers' time for the I/O thread to make room
++                const int64_t deadlineNs = ::android::uptimeNanos() + 2 * framesToNs(frameCount);
++                ssize_t room;
++                while ((room = mSinks[i]->availableToWrite()) >= 0 &&
++                       static_cast<size_t>(room) < frameCount &&
++                       ::android::uptimeNanos() < deadlineNs) {
++                    usleep(std::max<int64_t>(framesToNs(frameCount - room) / 1000, 1000));
++                }
++            }
+             ssize_t framesWritten = mSinks[i]->write(buffer, frameCount);
+             LOG_IF(FATAL, framesWritten < 0) << "Error writing into the pipe: " << framesWritten;
+             if (ssize_t framesLost = static_cast<ssize_t>(frameCount) - framesWritten;
+@@ -144,6 +171,10 @@ StreamAlsaMonoPipe::~StreamAlsaMonoPipe() {
+     return ::android::OK;
+ }
+ 
++int64_t StreamAlsaMonoPipe::framesToNs(size_t frames) const {
++    return static_cast<int64_t>(frames) * 1000000000LL / getContext().getSampleRate();
++}
++
+ void StreamAlsaMonoPipe::shutdown() {
+     teardownIo();
+ }
+diff --git a/audio/aidl/default/include/core-impl/StreamAlsaMonoPipe.h b/audio/aidl/default/include/core-impl/StreamAlsaMonoPipe.h
+index 98f4d3b..ff4ba07 100644
+--- a/audio/aidl/default/include/core-impl/StreamAlsaMonoPipe.h
++++ b/audio/aidl/default/include/core-impl/StreamAlsaMonoPipe.h
+@@ -43,7 +43,14 @@ class StreamAlsaMonoPipe : public StreamAlsaBase {
+                                  int32_t* latencyMs) override;
+     void shutdown() override;
+ 
++  protected:
++    // transfer() waits for the I/O thread: a read until the pipe holds the frames, a write
++    // until it has room for them, so the stream runs at the device's clock. Otherwise reads
++    // pad with silence and writes drop what does not fit, and the caller paces the stream.
++    bool mPacedByDevice = false;
++
+   private:
++    int64_t framesToNs(size_t frames) const;
+     ::android::NBAIO_Format getPipeFormat() const;
+     ::android::sp<::android::MonoPipe> makeSink(bool writeCanBlock);
+     ::android::sp<::android::MonoPipeReader> makeSource(::android::MonoPipe* pipe);
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index 2c4e1de..1f2a234 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -44,6 +44,7 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+     : StreamAlsaMonoPipe(context, metadata, 3 /*readWriteRetries*/),
+       mIsAsynchronous(!!getContext().getAsyncCallback()),
+       mStubDriver(getContext()) {
++    mPacedByDevice = GetBoolProperty("ro.vendor.audio.primary.hw_paced", false);
+     context->startStreamDataProcessor();
+ }
+ 
+@@ -98,6 +99,12 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+     if (isStubStreamOnWorker()) {
+         return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
+     }
++    // Paced by the device (ro.vendor.audio.primary.hw_paced): the workaround below would
++    // skip a whole buffer whenever the stream drifts behind the system clock (85 ms of
++    // silence every ~0.7 s when recording on the Redmi K30 Ultra).
++    if (mPacedByDevice) {
++        return StreamAlsaMonoPipe::transfer(buffer, frameCount, actualFrameCount, latencyMs);
++    }
+     // This is a workaround for the emulator implementation which has a host-side buffer
+     // and is not being able to achieve real-time behavior similar to ADSPs (b/302587331).
+     if (!mSkipNextTransfer) {

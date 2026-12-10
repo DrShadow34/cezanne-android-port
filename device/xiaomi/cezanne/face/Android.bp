@@ -1,0 +1,59 @@
+// Face unlock: android.hardware.biometrics.face on the pop-up front camera
+// (camera service's vendor client) with YuNet + SFace + MiniFASNet (liveness) on ONNX Runtime;
+// cezanne-face-test is the engine + camera without the HAL, for debugging.
+filegroup {
+    name: "cezanne_face_engine_srcs",
+    srcs: ["Engine.cpp"],
+}
+
+cc_defaults {
+    name: "cezanne_face_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "Camera.cpp",
+        "Engine.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libcamera2ndk_vendor",
+        "liblog",
+        "libmediandk",
+        "libnativewindow",
+        "libonnxruntime",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-O2",
+    ],
+}
+
+cc_binary {
+    name: "android.hardware.biometrics.face-service.cezanne",
+    defaults: ["cezanne_face_defaults"],
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.biometrics.face-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.biometrics.face-service.cezanne.xml"],
+    srcs: ["Face.cpp"],
+    shared_libs: ["libbinder_ndk"],
+    static_libs: [
+        "android.hardware.biometrics.face-V5-ndk",
+        "android.hardware.biometrics.common-V4-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.keymaster-V4-ndk",
+    ],
+    required: [
+        "cezanne-face-yunet",
+        "cezanne-face-sface",
+        "cezanne-face-liveness-v2",
+        "cezanne-face-liveness-v1se",
+    ],
+}
+
+cc_binary {
+    name: "cezanne-face-test",
+    defaults: ["cezanne_face_defaults"],
+    srcs: ["face-test.cpp"],
+}

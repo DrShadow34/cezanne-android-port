@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 06:00:00 +0100
+Subject: [PATCH] doze: the panel's own low-power mode through sysfs
+
+ro.vendor.hwc.drm.doze_path names a sysfs file of the primary panel's
+doze (AOD) mode: 0 off, 1 dim, 2 bright. With it the display reports
+DisplayCapability::DOZE and takes DOZE / DOZE_SUSPEND: the CRTC stays (or
+comes) on and the panel switches to doze, where it keeps showing its frame
+memory at its own low level, through new frames and with the CRTC off in
+system suspend (a command-mode panel). The display brightness picks the
+level (bright from ro.vendor.hwc.drm.doze_bright_above, default 0.05; the
+panel ignores the backlight in doze). Leaving doze for ON switches back
+first; for OFF a black frame goes out first, else the panel shows its
+frame memory at the normal level for a moment before it goes off.
+
+---
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 7f3b7ee..0172305 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -18,9 +18,17 @@
+ 
+ #include "HwcDisplay.h"
+ 
++#include <cerrno>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstring>
+ #include <sstream>
++#include <string>
++
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <android-base/unique_fd.h>
+ 
+ #include <ui/ColorSpace.h>
+ #include <ui/GraphicTypes.h>
+@@ -568,6 +576,9 @@ bool HwcDisplay::IsDozeSupported() const {
+   if (IsInHeadlessMode()) {
+     return false;
+   }
++  if (HasPanelDoze()) {
++    return true;
++  }
+   return BackendManager::GetInstance().IsDozeSupported(
+       GetPipe().device->GetName());
+ }
+@@ -576,10 +587,38 @@ bool HwcDisplay::IsDozeSuspendSupported() const {
+   if (IsInHeadlessMode()) {
+     return false;
+   }
++  if (HasPanelDoze()) {
++    return true;
++  }
+   return BackendManager::GetInstance().IsDozeSuspendSupported(
+       GetPipe().device->GetName());
+ }
+ 
++auto HwcDisplay::HasPanelDoze() const -> bool {
++  return handle_ == kPrimaryDisplay && !Properties::DozePath().empty();
++}
++
++void HwcDisplay::SetPanelDoze(int level) {
++  if (level == panel_doze_) {
++    return;
++  }
++  const std::string path = Properties::DozePath();
++  const std::string value = std::to_string(level);
++  const android::base::unique_fd fd(open(path.c_str(), O_WRONLY | O_CLOEXEC));
++  if (!fd.ok() || write(fd.get(), value.data(), value.size()) < 0) {
++    // an unpowered panel is not in doze either
++    if (level == 0 && errno == ENODEV) {
++      panel_doze_ = 0;
++      return;
++    }
++    ALOGE("Panel doze %d -> %d: writing %s failed: %s", panel_doze_, level,
++          path.c_str(), strerror(errno));
++    return;
++  }
++  ALOGI("Panel doze %d -> %d", panel_doze_, level);
++  panel_doze_ = level;
++}
++
+ bool HwcDisplay::IsSuspendSupported() const {
+   if (IsInHeadlessMode()) {
+     return false;
+@@ -600,10 +639,39 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   if (mode == PowerMode::kSuspend && !IsSuspendSupported()) {
+     return HwcDisplay::Error::kUnsupported;
+   }
+-
+   if (IsInHeadlessMode()) {
+     return HwcDisplay::Error::kNone;
+   }
++
++  const bool doze = mode == PowerMode::kDoze ||
++                    mode == PowerMode::kDozeSuspend;
++  if (HasPanelDoze() && !doze && panel_doze_ != 0) {
++    // Out of doze to off: a black frame first, else the panel shows its
++    // frame memory at the normal level for a moment before it goes off.
++    if (mode == PowerMode::kOff && GetPipe().atomic_commit_sink->IsActive()) {
++      AtomicCommitArgs black{};
++      black.blocking = true;
++      black.composition = std::make_shared<LayerToPlaneJoiningPlan>();
++      ExecuteAtomicCommit(black);
++    }
++    SetPanelDoze(0);
++  }
++
++  const HwcDisplay::Error err = ApplyPowerMode(mode);
++
++  // Into doze (also DOZE <-> DOZE_SUSPEND: the CRTC stays on, the panel
++  // shows its frame memory once frames stop).
++  if (HasPanelDoze() && doze && err == HwcDisplay::Error::kNone) {
++    if (GetPipe().atomic_commit_sink->IsActive()) {
++      SetPanelDoze(doze_brightness_ >= Properties::DozeBrightAbove() ? 2 : 1);
++    } else {
++      ALOGE("Doze requested with the display inactive");
++    }
++  }
++  return err;
++}
++
++HwcDisplay::Error HwcDisplay::ApplyPowerMode(PowerMode mode) {
+   bool enabled = mode != PowerMode::kOff;
+ 
+   // If the request is to enable the display, the CRTC is not active, and an
+@@ -1483,6 +1551,13 @@ std::pair<uint32_t, uint32_t> HwcDisplay::GetSize() const {
+ }
+ 
+ auto HwcDisplay::SetBrightness(float brightness) -> bool {
++  // In doze the panel ignores the backlight; the brightness picks its level.
++  if (brightness >= 0.0F) {
++    doze_brightness_ = brightness;
++  }
++  if (HasPanelDoze() && panel_doze_ != 0) {
++    SetPanelDoze(doze_brightness_ >= Properties::DozeBrightAbove() ? 2 : 1);
++  }
+   if (!HasBacklight()) {
+     return false;
+   }
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49..9a34e3a 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -170,6 +170,11 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   auto SetBrightness(float brightness) -> bool;
+ 
++  // DOZE / DOZE_SUSPEND power modes (DisplayCapability::DOZE)
++  auto SupportsDoze() const -> bool {
++    return IsDozeSupported();
++  }
++
+   auto SetContentType(ContentType content_type) {
+     content_type_ = content_type;
+   }
+@@ -291,6 +296,15 @@ class HwcDisplay : public ICompositorDisplay {
+   bool IsDozeSupported() const;
+   bool IsDozeSuspendSupported() const;
+   bool IsSuspendSupported() const;
++  // The pipeline active or not for |mode| (SetPowerMode without the doze)
++  HwcDisplay::Error ApplyPowerMode(PowerMode mode);
++
++  // The panel's own doze mode (Properties::DozePath): it keeps showing its
++  // frame memory at a fixed low level, through frames and with the CRTC off.
++  auto HasPanelDoze() const -> bool;
++  void SetPanelDoze(int level);
++  int panel_doze_ = -1;          // level written last, -1 unknown (startup)
++  float doze_brightness_ = 0.0F;  // display brightness, picks the level
+ 
+   // Create AtomicCommitArgs to commit at the next vsync. Returns nullopt if
+   // such AtomicCommitArgs cannot be created due to lack of drm resources or
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index 0e5d7d9..784e765 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -983,6 +983,9 @@ ndk::ScopedAStatus ComposerClient::getDisplayCapabilities(
+   if (display->HasBacklight()) {
+     caps->emplace_back(DisplayCapability::BRIGHTNESS);
+   }
++  if (display->SupportsDoze()) {
++    caps->emplace_back(DisplayCapability::DOZE);
++  }
+   return ndk::ScopedAStatus::ok();
+ }
+ 
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index b89f1da..c184049 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -174,4 +174,19 @@ auto Properties::BacklightIsLinear() -> bool {
+   return (property_get_bool("ro.vendor.hwc.drm.backlight_linear", 0) != 0);
+ }
+ 
++// sysfs file of the panel's own low-power (doze) mode on the primary display:
++// 0 off, 1 dim, 2 bright
++auto Properties::DozePath() -> std::string {
++  char path[PROPERTY_VALUE_MAX];
++  property_get("ro.vendor.hwc.drm.doze_path", path, "");
++  return {path};
++}
++
++// display brightness (0..1) from which the panel dozes at its bright level
++auto Properties::DozeBrightAbove() -> float {
++  char value[PROPERTY_VALUE_MAX];
++  property_get("ro.vendor.hwc.drm.doze_bright_above", value, "0.05");
++  return std::strtof(value, nullptr);
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/utils/properties.h b/utils/properties.h
+index b0ca3ca..035c370 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -39,6 +39,8 @@ class Properties {
+   static auto UseColorPipeline() -> bool;
+   static auto DropDrmMasterAfterInit() -> bool;
+   static auto BacklightIsLinear() -> bool;
++  static auto DozePath() -> std::string;
++  static auto DozeBrightAbove() -> float;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
+ };

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 16:20:00 +0100
+Subject: [PATCH] Display: refresh rates labelled with their nominal rate
+
+The peak and minimum refresh rate lists showed each mode's exact rate:
+the Redmi K30 Ultra's panel offered "121.72Hz" and "60.86Hz". A mode within
+2.5 % of a common rate (24 .. 240 Hz) is now labelled with that rate
+(120Hz, 60Hz); the setting still stores the mode's exact rate, which the
+display mode votes need (60.00 would rule out the 60.86 Hz mode).
+
+Change-Id: I3f8a1c6e9b2d5f0a7c4e1b8d3a6f9c2e5b0d7a41
+---
+
+diff --git a/src/com/android/settings/display/MinRefreshRatePreferenceController.java b/src/com/android/settings/display/MinRefreshRatePreferenceController.java
+index b9c6304..b09613f 100644
+--- a/src/com/android/settings/display/MinRefreshRatePreferenceController.java
++++ b/src/com/android/settings/display/MinRefreshRatePreferenceController.java
+@@ -55,8 +55,8 @@ public class MinRefreshRatePreferenceController extends BasePreferenceController
+             for (Display.Mode m : modes) {
+                 if (m.getPhysicalWidth() == mode.getPhysicalWidth() &&
+                         m.getPhysicalHeight() == mode.getPhysicalHeight()) {
+-                    mEntries.add(String.format("%.02fHz", m.getRefreshRate())
+-                            .replaceAll("[\\.,]00", ""));
++                    mEntries.add(PeakRefreshRateListPreferenceController.refreshRateLabel(
++                            m.getRefreshRate()));
+                     mValues.add(String.format(Locale.US, "%.02f", m.getRefreshRate()));
+                 }
+             }
+diff --git a/src/com/android/settings/display/PeakRefreshRateListPreferenceController.java b/src/com/android/settings/display/PeakRefreshRateListPreferenceController.java
+index 9acf6c1..3585a11 100644
+--- a/src/com/android/settings/display/PeakRefreshRateListPreferenceController.java
++++ b/src/com/android/settings/display/PeakRefreshRateListPreferenceController.java
+@@ -46,6 +46,20 @@ public class PeakRefreshRateListPreferenceController extends BasePreferenceContr
+ 
+     private static float DEFAULT_REFRESH_RATE = 60f;
+ 
++    // Common refresh rates: a mode within 2.5 % of one is labelled with it (a panel's 121.72 Hz
++    // as 120Hz); the setting keeps the mode's exact rate.
++    private static final int[] NOMINAL_REFRESH_RATES =
++            {24, 25, 30, 48, 50, 60, 72, 75, 90, 96, 100, 120, 144, 165, 240};
++
++    static String refreshRateLabel(float refreshRate) {
++        for (int nominal : NOMINAL_REFRESH_RATES) {
++            if (Math.abs(refreshRate - nominal) <= nominal * 0.025f) {
++                return nominal + "Hz";
++            }
++        }
++        return String.format("%.02fHz", refreshRate).replaceAll("[\\.,]00", "");
++    }
++
+     private static final String TAG = "PeakRefreshRatePrefCtr";
+     private static final float INVALIDATE_REFRESH_RATE = -1f;
+ 
+@@ -85,8 +99,7 @@ public class PeakRefreshRateListPreferenceController extends BasePreferenceContr
+             for (Display.Mode m : modes) {
+                 if (m.getPhysicalWidth() == mode.getPhysicalWidth() &&
+                         m.getPhysicalHeight() == mode.getPhysicalHeight()) {
+-                    mEntries.add(String.format("%.02fHz", m.getRefreshRate())
+-                            .replaceAll("[\\.,]00", ""));
++                    mEntries.add(refreshRateLabel(m.getRefreshRate()));
+                     mValues.add(mValues.isEmpty()
+                             ? "Infinity"
+                             : String.format(Locale.US, "%.02f", m.getRefreshRate()));

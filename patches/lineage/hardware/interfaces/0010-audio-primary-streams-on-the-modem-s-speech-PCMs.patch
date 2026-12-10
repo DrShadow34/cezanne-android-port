@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 04:00:00 +0100
+Subject: [PATCH] audio: primary streams on the modem's speech PCMs (bridged
+ calls)
+
+A call to a device of another module (a Bluetooth headset: the SCO ports
+are the bluetooth module's) has no device to device route in this module:
+the framework bridges it in software, with an input stream on Telephony Rx
+and an output stream on Telephony Tx. Those were stub streams (silence),
+and without a patch nothing switched the modem's speech on.
+
+Telephony Rx / Tx with a "CARD_<n>_DEV_<m>" address are real streams now
+(mixer paths "telephony-rx" / "telephony-tx"), and while one is connected
+the speech path is on without voice paths of its own.
+---
+diff -urp a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
+--- a/audio/aidl/default/include/core-impl/StreamPrimary.h	2026-11-17 03:00:01.713601109 +0100
++++ b/audio/aidl/default/include/core-impl/StreamPrimary.h	2026-11-17 03:00:26.750513065 +0100
+@@ -74,6 +74,7 @@ class StreamPrimary : public StreamAlsaM
+     DriverStubImpl mStubDriver;
+     mutable std::mutex mLock;
+     AlsaDeviceId mAlsaDeviceId GUARDED_BY(mLock) = kStubDeviceId;
++    bool mSpeechBridge = false;  // counted in Speech::bridge()
+ 
+     // Used by the worker thread only.
+     AlsaDeviceId mCurrAlsaDeviceId = kStubDeviceId;
+diff -urp a/audio/aidl/default/primary/PrimaryRouting.h b/audio/aidl/default/primary/PrimaryRouting.h
+--- a/audio/aidl/default/primary/PrimaryRouting.h	2026-11-17 03:00:01.706069377 +0100
++++ b/audio/aidl/default/primary/PrimaryRouting.h	2026-11-17 03:00:26.749943879 +0100
+@@ -98,6 +98,12 @@ class PrimaryRouting {
+                 return "back-mic";
+             case AudioDeviceType::IN_HEADSET:
+                 return "headset-mic";
++            // a call bridged by the framework (e.g. to a Bluetooth headset of another
++            // module): the modem's downlink to a capture PCM, a playback PCM to its uplink
++            case AudioDeviceType::IN_TELEPHONY_RX:
++                return "telephony-rx";
++            case AudioDeviceType::OUT_TELEPHONY_TX:
++                return "telephony-tx";
+             default:
+                 return nullptr;
+         }
+diff -urp a/audio/aidl/default/primary/Speech.cpp b/audio/aidl/default/primary/Speech.cpp
+--- a/audio/aidl/default/primary/Speech.cpp	2026-11-17 03:00:01.692202257 +0100
++++ b/audio/aidl/default/primary/Speech.cpp	2026-11-17 03:00:26.750568497 +0100
+@@ -302,6 +302,25 @@ void Speech::offLocked() {
+ 
+ void Speech::route(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in) {
+     std::lock_guard l(mLock);
++    mOut = out;
++    mIn = in;
++    updateLocked();
++}
++
++void Speech::bridge(int delta) {
++    std::lock_guard l(mLock);
++    mBridges = std::max(0, mBridges + delta);
++    LOG(INFO) << __func__ << ": " << mBridges << " telephony stream(s)";
++    updateLocked();
++}
++
++void Speech::updateLocked() {
++    // the call's own devices first; bridged: device types without a voice path
++    std::optional<AudioDeviceType> out = mOut, in = mIn;
++    if (!out && mBridges > 0) {
++        out = AudioDeviceType::OUT_DEVICE;
++        in = AudioDeviceType::IN_DEVICE;
++    }
+     if (!out) {
+         if (mOn) offLocked();
+         return;
+diff -urp a/audio/aidl/default/primary/Speech.h b/audio/aidl/default/primary/Speech.h
+--- a/audio/aidl/default/primary/Speech.h	2026-11-17 03:00:01.699768687 +0100
++++ b/audio/aidl/default/primary/Speech.h	2026-11-17 03:00:26.750371480 +0100
+@@ -39,6 +39,9 @@ class Speech {
+ 
+     // the call's output / input devices; no output: the call's audio ended
+     void route(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in);
++    // a stream on Telephony Rx / Tx opened (+1) or gone (-1): a call whose audio the
++    // framework carries to a device of another module; speech is on without voice paths
++    void bridge(int delta);
+     void setMicMute(bool mute);
+     void setVolume(float volume);  // 0..1
+ 
+@@ -58,6 +61,9 @@ class Speech {
+     int mFd GUARDED_BY(mLock) = -1;
+     uint8_t* mShm GUARDED_BY(mLock) = nullptr;
+     struct pcm* mPcm[2] GUARDED_BY(mLock) = {nullptr, nullptr};
++    void updateLocked() REQUIRES(mLock);
++    std::optional<AudioDeviceType> mOut GUARDED_BY(mLock), mIn GUARDED_BY(mLock);
++    int mBridges GUARDED_BY(mLock) = 0;
+     bool mOn GUARDED_BY(mLock) = false;
+     bool mMuted GUARDED_BY(mLock) = false;
+     int mDl GUARDED_BY(mLock) = 0;  // 0.25 dB
+diff -urp a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+--- a/audio/aidl/default/primary/StreamPrimary.cpp	2026-11-17 03:00:01.683068574 +0100
++++ b/audio/aidl/default/primary/StreamPrimary.cpp	2026-11-17 03:00:26.750545616 +0100
+@@ -27,6 +27,7 @@
+ 
+ #include "core-impl/StreamPrimary.h"
+ #include "PrimaryRouting.h"
++#include "Speech.h"
+ 
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+@@ -148,6 +149,10 @@ StreamPrimary::StreamPrimary(StreamConte
+ }
+ 
+ void StreamPrimary::shutdown() {
++    if (mSpeechBridge) {
++        mSpeechBridge = false;
++        Speech::get().bridge(-1);
++    }
+     StreamAlsaMonoPipe::shutdown();
+     mStubDriver.shutdown();
+ }
+@@ -167,6 +172,14 @@ ndk::ScopedAStatus StreamPrimary::setCon
+     if (!devices.empty() && !useStubStream(mIsInput, devices[0])) {
+         PrimaryRouting::get().route(mIsInput, devices);
+     }
++    // a real stream on the modem's speech PCM: the call's audio goes through the framework
++    const bool bridge = !devices.empty() && !useStubStream(mIsInput, devices[0]) &&
++                        (devices[0].type.type == AudioDeviceType::IN_TELEPHONY_RX ||
++                         devices[0].type.type == AudioDeviceType::OUT_TELEPHONY_TX);
++    if (bridge != mSpeechBridge) {
++        mSpeechBridge = bridge;
++        Speech::get().bridge(bridge ? 1 : -1);
++    }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+         if (streamDataProcessor != nullptr) {
+@@ -221,6 +234,15 @@ bool StreamPrimary::useStubStream(
+             GetBoolProperty("ro.boot.audio.tinyalsa.simulate_input", false);
+     static const bool kSimulateOutput =
+             GetBoolProperty("ro.boot.audio.tinyalsa.ignore_output", false);
++    // Telephony Rx / Tx with a "CARD_<n>_DEV_<m>" address: PCMs wired to the modem's speech
++    // path (the framework bridges a call to a device of another module through them)
++    const bool addressed = device.address.getTag() == AudioDeviceAddress::id &&
++                           device.address.get<AudioDeviceAddress::id>().find("CARD_") !=
++                                   std::string::npos;
++    if (addressed && (device.type.type == AudioDeviceType::IN_TELEPHONY_RX ||
++                      device.type.type == AudioDeviceType::OUT_TELEPHONY_TX)) {
++        return isInput ? kSimulateInput : kSimulateOutput;
++    }
+     if (isInput) {
+         return kSimulateInput || device.type.type == AudioDeviceType::IN_TELEPHONY_RX ||
+                device.type.type == AudioDeviceType::IN_FM_TUNER ||

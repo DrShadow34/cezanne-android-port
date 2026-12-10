@@ -1,0 +1,5 @@
+# loaded by their services, not by modalias (Arch: modprobe.d blacklist)
+blocklist gps_drv_dl_v010
+blocklist cezanne-vdec
+blocklist cezanne-venc
+blocklist cezanne-vencdev

@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 16:00:00 +0100
+Subject: [PATCH] audio: primary: a call's uplink through a filter library
+
+ro.vendor.audio.primary.speech_filter names a library (speech_filter_create /
+_process / _destroy: mono, 10 ms at a time, e.g. a noise suppressor). With
+it a call on the phone's own microphones takes the mixer path
+"voice-filter-<microphone path>" instead of "voice-<...>": a thread in the
+HAL reads the microphones from the PCM ..._filter_capture, runs the
+library on the left channel and writes the result to ..._filter_playback,
+which the path connects to the modem; with speech_filter_reference in the
+library and a PCM ..._filter_reference (the downlink) it gets the far end
+too, for an echo canceller. Without the library, the path or the
+PCMs the call is routed as before. persist.vendor.audio.speech_filter =
+false switches it off.
+---
+diff -urp a/audio/aidl/default/primary/PrimaryRouting.h b/audio/aidl/default/primary/PrimaryRouting.h
+--- a/audio/aidl/default/primary/PrimaryRouting.h	2026-11-21 15:12:22.558413694 +0100
++++ b/audio/aidl/default/primary/PrimaryRouting.h	2026-11-21 15:13:40.222539249 +0100
+@@ -33,7 +33,9 @@ namespace aidl::android::hardware::audio
+ // file): one path per device type, one current path for output and one for input. A voice call
+ // adds "voice-<output path>" and "voice-<input path>" (a modem's speech PCM to the amplifiers /
+ // codec and from the microphones) on top; when they go, the streams' own paths are applied
+-// again, as both touch the same controls.
++// again, as both touch the same controls. A call whose uplink the HAL filters (Speech.cpp) takes
++// "voice-filter-<input path>" instead: the microphones to a capture PCM and a playback PCM to
++// the modem, not the microphones to the modem.
+ class PrimaryRouting {
+   public:
+     using AudioDeviceType = ::aidl::android::media::audio::common::AudioDeviceType;
+@@ -62,14 +64,16 @@ class PrimaryRouting {
+         current = next;
+     }
+ 
+-    // the call's paths for its output / input device, nullopt: none (the call ended)
+-    void voice(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in) {
++    // the call's paths for its output / input device, nullopt: none (the call ended);
++    // false: a path is missing
++    bool voice(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in,
++               bool filtered = false) {
+         std::lock_guard l(mLock);
+-        if (!initLocked()) return;
++        if (!initLocked()) return false;
+         std::string next[2];
+         if (out && pathForDevice(*out)) next[0] = std::string("voice-") + pathForDevice(*out);
+-        if (in && pathForDevice(*in)) next[1] = std::string("voice-") + pathForDevice(*in);
+-        if (next[0] == mVoice[0] && next[1] == mVoice[1]) return;
++        if (in && pathForDevice(*in)) next[1] = std::string(filtered ? "voice-filter-" : "voice-") + pathForDevice(*in);
++        if (next[0] == mVoice[0] && next[1] == mVoice[1]) return mVoiceOk;
+         for (auto& v : mVoice)
+             if (!v.empty()) audio_route_reset_path(mRoute, v.c_str());
+         // the streams' paths again (the voice ones may have reset shared controls)
+@@ -77,9 +81,10 @@ class PrimaryRouting {
+             if (!p.empty()) audio_route_apply_path(mRoute, p.c_str());
+         mVoice[0] = next[0];
+         mVoice[1] = next[1];
+-        applyVoiceLocked();
++        mVoiceOk = applyVoiceLocked();
+         audio_route_update_mixer(mRoute);
+         LOG(INFO) << __func__ << ": voice paths \"" << mVoice[0] << "\", \"" << mVoice[1] << "\"";
++        return mVoiceOk;
+     }
+ 
+     static const char* pathForDevice(AudioDeviceType type) {
+@@ -125,11 +130,14 @@ class PrimaryRouting {
+         return mRoute != nullptr;
+     }
+ 
+-    void applyVoiceLocked() REQUIRES(mLock) {
++    bool applyVoiceLocked() REQUIRES(mLock) {
++        bool ok = true;
+         for (auto& v : mVoice)
+-            if (!v.empty())
+-                LOG_IF(ERROR, audio_route_apply_path(mRoute, v.c_str()) != 0)
+-                        << __func__ << ": no mixer path " << v;
++            if (!v.empty() && audio_route_apply_path(mRoute, v.c_str()) != 0) {
++                LOG(WARNING) << __func__ << ": no mixer path " << v;
++                ok = false;
++            }
++        return ok;
+     }
+ 
+     std::mutex mLock;
+@@ -137,6 +145,7 @@ class PrimaryRouting {
+     bool mInitTried GUARDED_BY(mLock) = false;
+     std::string mPath[2] GUARDED_BY(mLock);   // the streams': output, input
+     std::string mVoice[2] GUARDED_BY(mLock);  // a call's: output, input
++    bool mVoiceOk GUARDED_BY(mLock) = true;
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core
+diff -urp a/audio/aidl/default/primary/Speech.cpp b/audio/aidl/default/primary/Speech.cpp
+--- a/audio/aidl/default/primary/Speech.cpp	2026-11-21 15:12:22.558541569 +0100
++++ b/audio/aidl/default/primary/Speech.cpp	2026-11-21 18:04:14.516717184 +0100
+@@ -18,8 +18,10 @@
+ 
+ #include "Speech.h"
+ 
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <sched.h>
+ #include <sound/asound.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -30,7 +32,10 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstring>
++#include <atomic>
+ #include <string>
++#include <thread>
++#include <vector>
+ 
+ #include <android-base/logging.h>
+ #include <android-base/properties.h>
+@@ -40,9 +45,201 @@
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++using ::android::base::GetBoolProperty;
+ using ::android::base::GetIntProperty;
+ using ::android::base::GetProperty;
+ 
++/*
++ * A call's uplink through the HAL. ro.vendor.audio.primary.speech_filter names a library with
++ *     void* speech_filter_create(int rate);
++ *     void speech_filter_process(void* filter, int16_t* samples, int count);
++ *     void speech_filter_destroy(void* filter);
++ * and optionally
++ *     void speech_filter_reference(void* filter, const int16_t* samples, int count);
++ * (mono, 10 ms at a time, in place: e.g. a noise suppressor; the reference is the far end's
++ * speech of the same 10 ms, given first, for an echo canceller). A thread reads the microphones
++ * from ro.vendor.audio.primary.speech_filter_capture (a PCM device the mixer path
++ * "voice-filter-<microphone path>" feeds), gives the left channel to the library and writes the
++ * result to both channels of ..._playback (which that path connects to the modem); the
++ * reference comes from ..._reference (the modem's downlink, by the same path). It holds a
++ * wake lock: without it nothing kept the processor awake in a call with the screen off.
++ * persist.vendor.audio.speech_filter = false switches it off (from the next call on).
++ */
++class SpeechFilter {
++  public:
++    static bool wanted() {
++        return library().create != nullptr &&
++               GetBoolProperty("persist.vendor.audio.speech_filter", true);
++    }
++
++    // nullptr: not possible (the PCMs do not open)
++    static SpeechFilter* start(int card) {
++        const int devices[2] = {
++                GetIntProperty("ro.vendor.audio.primary.speech_filter_playback", -1),
++                GetIntProperty("ro.vendor.audio.primary.speech_filter_capture", -1)};
++        if (devices[0] < 0 || devices[1] < 0) return nullptr;
++        struct pcm_config config = {};
++        config.channels = 2;
++        config.rate = kRate;
++        config.format = PCM_FORMAT_S16_LE;
++        config.period_size = kFrame;
++        config.period_count = 4;
++        struct pcm* pcms[2];
++        bool ok = true;
++        for (int i = 0; i < 2; i++) {
++            // playback starts 20 ms ahead of the modem; a capture with its first read (a
++            // read of less than the start threshold never starts it: it only times out).
++            // Capture: a long buffer, the kernel waits 1.1 x the buffer for a period before
++            // a read fails (10 ms periods all the same: nothing waits in it once it runs)
++            config.period_count = i == 0 ? 4 : kCapturePeriods;
++            config.start_threshold = i == 0 ? 2 * kFrame : 1;
++            pcms[i] = pcm_open(card, devices[i], i == 0 ? PCM_OUT : PCM_IN, &config);
++            if (!pcm_is_ready(pcms[i])) {
++                LOG(ERROR) << __func__ << ": PCM " << devices[i] << ": " << pcm_get_error(pcms[i]);
++                ok = false;
++            }
++        }
++        // the microphones must deliver before the call depends on them
++        if (ok) {
++            std::vector<int16_t> probe(2 * kFrame);
++            if (pcm_read(pcms[1], probe.data(), probe.size() * sizeof(int16_t)) != 0) {
++                LOG(ERROR) << __func__ << ": capture: " << pcm_get_error(pcms[1]);
++                ok = false;
++            }
++        }
++        void* filter = ok ? library().create(kRate) : nullptr;
++        if (filter == nullptr) {
++            for (auto p : pcms) pcm_close(p);
++            return nullptr;
++        }
++        // the far end for an echo canceller: without it the filter runs as it is
++        struct pcm* reference = nullptr;
++        const int device = GetIntProperty("ro.vendor.audio.primary.speech_filter_reference", -1);
++        // (..._reference_channels: 1 for a mono capture device)
++        config.channels = GetIntProperty("ro.vendor.audio.primary.speech_filter_reference_channels",
++                                         2) == 1 ? 1 : 2;
++        if (device >= 0 && library().reference != nullptr) {
++            reference = pcm_open(card, device, PCM_IN, &config);
++            if (!pcm_is_ready(reference)) {
++                LOG(WARNING) << __func__ << ": reference PCM " << device << ": "
++                             << pcm_get_error(reference);
++                pcm_close(reference);
++                reference = nullptr;
++            }
++        }
++        return new SpeechFilter(pcms[0], pcms[1], reference, config.channels, filter);
++    }
++
++    ~SpeechFilter() {
++        mStop = true;
++        mThread.join();
++        pcm_close(mOut);
++        pcm_close(mIn);
++        if (mReference) pcm_close(mReference);
++        library().destroy(mFilter);
++        wakeLock(false);
++    }
++
++  private:
++    static constexpr int kRate = 48000;
++    static constexpr int kFrame = kRate / 100;
++    static constexpr int kCapturePeriods = 16;
++    static constexpr char kWakeLock[] = "audio-speech-filter";
++
++    struct Library {
++        void* (*create)(int) = nullptr;
++        void (*process)(void*, int16_t*, int) = nullptr;
++        void (*reference)(void*, const int16_t*, int) = nullptr;
++        void (*destroy)(void*) = nullptr;
++    };
++    static const Library& library() {
++        static const Library lib = [] {
++            Library l;
++            const std::string name = GetProperty("ro.vendor.audio.primary.speech_filter", "");
++            if (name.empty()) return l;
++            void* h = dlopen(name.c_str(), RTLD_NOW);
++            if (h == nullptr) {
++                LOG(ERROR) << "speech filter " << name << ": " << dlerror();
++                return l;
++            }
++            l.create = reinterpret_cast<void* (*)(int)>(dlsym(h, "speech_filter_create"));
++            l.process = reinterpret_cast<void (*)(void*, int16_t*, int)>(
++                    dlsym(h, "speech_filter_process"));
++            l.destroy = reinterpret_cast<void (*)(void*)>(dlsym(h, "speech_filter_destroy"));
++            l.reference = reinterpret_cast<void (*)(void*, const int16_t*, int)>(
++                    dlsym(h, "speech_filter_reference"));
++            if (!l.create || !l.process || !l.destroy) {
++                LOG(ERROR) << "speech filter " << name << ": not the interface";
++                l = Library();
++            }
++            return l;
++        }();
++        return lib;
++    }
++
++    static void wakeLock(bool hold) {
++        int fd = open(hold ? "/sys/power/wake_lock" : "/sys/power/wake_unlock",
++                      O_WRONLY | O_CLOEXEC);
++        if (fd < 0) return;
++        if (write(fd, kWakeLock, sizeof(kWakeLock) - 1) < 0) PLOG(WARNING) << "wake lock";
++        close(fd);
++    }
++
++    SpeechFilter(struct pcm* out, struct pcm* in, struct pcm* reference, int referenceChannels,
++                 void* filter)
++        : mOut(out),
++          mIn(in),
++          mReference(reference),
++          mReferenceChannels(referenceChannels),
++          mFilter(filter) {
++        wakeLock(true);
++        mThread = std::thread([this] { run(); });
++    }
++
++    void run() {
++        struct sched_param sp = {};
++        sp.sched_priority = 2;
++        sched_setscheduler(0, SCHED_FIFO, &sp);  // may be refused: then as the HAL's threads
++        std::vector<int16_t> stereo(2 * kFrame), mono(kFrame), far(2 * kFrame);
++        long frames = 0, errors[3] = {0, 0, 0};
++        while (!mStop) {
++            // tinyalsa prepares and starts again by itself after an error
++            if (pcm_read(mIn, stereo.data(), stereo.size() * sizeof(int16_t)) != 0) {
++                if (++errors[1] > 1000) break;
++                usleep(2000);
++                continue;
++            }
++            for (int i = 0; i < kFrame; i++) mono[i] = stereo[2 * i];
++            // the same clock runs both captures: the far end's 10 ms are there too
++            if (mReference != nullptr) {
++                if (pcm_read(mReference, far.data(),
++                             mReferenceChannels * kFrame * sizeof(int16_t)) == 0) {
++                    if (mReferenceChannels == 2)
++                        for (int i = 0; i < kFrame; i++) far[i] = far[2 * i];
++                    library().reference(mFilter, far.data(), kFrame);
++                } else {
++                    errors[2]++;
++                }
++            }
++            library().process(mFilter, mono.data(), kFrame);
++            for (int i = 0; i < kFrame; i++) stereo[2 * i] = stereo[2 * i + 1] = mono[i];
++            if (pcm_write(mOut, stereo.data(), stereo.size() * sizeof(int16_t)) != 0) errors[0]++;
++            frames++;
++        }
++        LOG(INFO) << "speech filter: " << frames / 100 << " s, " << errors[1] << " capture, "
++                  << errors[0] << " playback and " << errors[2] << " reference errors"
++                  << (mReference ? "" : " (no reference)");
++    }
++
++    struct pcm* const mOut;
++    struct pcm* const mIn;
++    struct pcm* const mReference;
++    const int mReferenceChannels;
++    void* const mFilter;
++    std::atomic<bool> mStop = false;
++    std::thread mThread;
++};
++
+ namespace {
+ 
+ /*
+@@ -245,7 +442,7 @@ bool Speech::requestInfoLocked(unsigned
+ void Speech::onLocked(AudioDeviceType out, AudioDeviceType in) {
+     if (!openLocked()) return;
+     auto t0 = std::chrono::steady_clock::now();
+-    PrimaryRouting::get().voice(out, in);
++    voicePathsLocked(out, in);
+     const int card = GetIntProperty("ro.vendor.audio.primary.card", 0);
+     const int device = GetIntProperty("ro.vendor.audio.primary.speech_pcm", -1);
+     if (device >= 0) {
+@@ -290,6 +487,8 @@ void Speech::offLocked() {
+     requestMailboxLocked(kUlMute, 1);
+     requestMailboxLocked(kSphOff, 0);
+     requestMailboxLocked(kUlMute, 0);
++    delete mFilter;
++    mFilter = nullptr;
+     for (auto& p : mPcm) {
+         if (p) pcm_close(p);
+         p = nullptr;
+@@ -328,10 +527,25 @@ void Speech::updateLocked() {
+     AudioDeviceType mic = in ? *in
+                           : *out == AudioDeviceType::OUT_HEADSET ? AudioDeviceType::IN_HEADSET
+                                                                  : AudioDeviceType::IN_MICROPHONE;
+-    if (mOn) PrimaryRouting::get().voice(out, mic);  // a switch (speaker, headset) during the call
++    if (mOn) voicePathsLocked(*out, mic);  // a switch (speaker, headset) during the call
+     else onLocked(*out, mic);
+ }
+ 
++// the call's mixer paths; the phone's own microphones through the filter where there is one
++void Speech::voicePathsLocked(AudioDeviceType out, AudioDeviceType mic) {
++    const bool own = mic == AudioDeviceType::IN_MICROPHONE || mic == AudioDeviceType::IN_HEADSET;
++    if (own && SpeechFilter::wanted() && PrimaryRouting::get().voice(out, mic, true)) {
++        if (mFilter == nullptr) {
++            mFilter = SpeechFilter::start(GetIntProperty("ro.vendor.audio.primary.card", 0));
++            LOG(INFO) << __func__ << ": uplink " << (mFilter ? "filtered" : "not filtered");
++        }
++        if (mFilter != nullptr) return;
++    }
++    delete mFilter;
++    mFilter = nullptr;
++    PrimaryRouting::get().voice(out, mic);
++}
++
+ void Speech::setMicMute(bool mute) {
+     std::lock_guard l(mLock);
+     if (mute != mMuted && mOn) requestMailboxLocked(kUlMute, mute);
+diff -urp a/audio/aidl/default/primary/Speech.h b/audio/aidl/default/primary/Speech.h
+--- a/audio/aidl/default/primary/Speech.h	2026-11-21 15:12:22.558646010 +0100
++++ b/audio/aidl/default/primary/Speech.h	2026-11-21 15:24:18.313118077 +0100
+@@ -27,11 +27,17 @@ struct pcm;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++class SpeechFilter;
++
+ // A modem's speech path on MediaTek CCCI (ro.vendor.audio.primary.speech_dev, e.g.
+ // /dev/ccci_aud): while a call's Telephony Rx patch exists, the modem's speech is on and its PCM
+ // is routed to the call's devices through the AFE (PrimaryRouting's voice paths, a hostless PCM
+ // device ro.vendor.audio.primary.speech_pcm holding the route powered). The modem processes the
+ // speech; the call volume is its downlink gain, the mic mute its uplink mute.
++//
++// With ro.vendor.audio.primary.speech_filter (a library, see Speech.cpp) the uplink of the
++// phone's own microphones goes through the HAL instead: capture PCM -> the library (echo
++// cancelling with the downlink as reference, noise suppression) -> playback PCM -> modem.
+ class Speech {
+   public:
+     using AudioDeviceType = ::aidl::android::media::audio::common::AudioDeviceType;
+@@ -62,6 +68,8 @@ class Speech {
+     uint8_t* mShm GUARDED_BY(mLock) = nullptr;
+     struct pcm* mPcm[2] GUARDED_BY(mLock) = {nullptr, nullptr};
+     void updateLocked() REQUIRES(mLock);
++    void voicePathsLocked(AudioDeviceType out, AudioDeviceType mic) REQUIRES(mLock);
++    SpeechFilter* mFilter GUARDED_BY(mLock) = nullptr;
+     std::optional<AudioDeviceType> mOut GUARDED_BY(mLock), mIn GUARDED_BY(mLock);
+     int mBridges GUARDED_BY(mLock) = 0;
+     bool mOn GUARDED_BY(mLock) = false;

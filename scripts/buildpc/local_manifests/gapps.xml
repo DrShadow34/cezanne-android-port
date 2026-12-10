@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MindTheGapps build-time GApps for Android 17 (vendor/gapps; device.mk
+     inherits arm64/arm64-vendor.mk when it is there). Installed into the
+     LineageOS checkout's .repo/local_manifests by scripts/sync-tree.sh. -->
+<manifest>
+  <remote name="mindthegapps" fetch="https://github.com/MindTheGapps/" />
+  <project name="vendor_gapps" path="vendor/gapps" remote="mindthegapps"
+           revision="cinnamonbun" clone-depth="1" />
+</manifest>

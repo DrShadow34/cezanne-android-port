@@ -1,0 +1,1071 @@
+Subject: camera: the IMX682's 9248x6944 mode, chosen by the frame size
+
+The vendor driver's custom4 table (full size, quad Bayer remosaiced by
+the sensor, 7.8 fps; pclk 567 MHz, line 10288, frame 7030) next to the
+binned preview one. The sensor takes the mode from the active format
+(anything beyond 4624x3472 is the full frame) and moves its control
+ranges; the CAMSV main channel lists both sizes and follows S_FMT. The
+receiver settings replayed from MIUI's binned mode work for both.
+
+The full mode's remosaic needs the module's QSC table: read from the
+EEPROM (0x50, 3024 bytes at 0x1257) and written to 0xca00 before the
+mode table, as the vendor driver does; without it (the correction on, no
+table) flat areas came out in colour blotches and rings.
+
+Long exposures as the vendor driver's LONG_EXP: the exposure control goes
+to 30 s whatever the frame length, the frame length follows it, and past
+16 bits of lines both are written shifted (0x3100). One long frame per
+write: the registers go back once it runs.
+
+A third mode, the vendor's custom3: 4624x2600 (the binned frame's middle
+rows) at 60 fps, pclk 855 MHz, line 5144, frame 2770, a third more symbols
+a second on the link. Chosen by its exact frame size. Its 880 Mpixel/s
+overran the seninf mux FIFO at 1 pixel/clock (mux IRQ status 0xd: FIFO
+overrun, line and frame size errors; no frames): the main channel now runs
+in pixel mode 2, set up as MIUI's register dumps show its CAMSV engines
+(mux CTRL_1 [9:8] = 2, cam mux check 2, PAK [6:5] = 2, TG SEN_MODE bit
+13), in all three modes.
+
+A fourth, custom2: 2312x1736 (the whole field) at 120 fps, pclk 609 MHz,
+line 2728, frame 1860.
+
+A fifth, hs_video: 1920x1080 (the middle 3840x2160 of the binned frame)
+at 240 fps, pclk 807 MHz, line 2728, frame 1232.
+
+The CAMSV DMA's FIFO thresholds (IMGO CON2 / CON3) as in MIUI's dumps:
+at the reset values the 60 fps mode lost every fifth frame while a
+recording ran (encoder and display on the bus as well).
+
+Android-only (android17-cezanne kernel/driver-patches), applied to
+cezanne-linux-port's linux/ tree before the package build.
+---
+--- a/drivers/camera/imx682.c	2026-11-18 00:54:55.613588983 +0100
++++ b/drivers/camera/imx682.c	2026-11-18 13:02:26.330746782 +0100
+@@ -2,8 +2,9 @@
+ /*
+  * Sony IMX682 64 MP quad-Bayer image sensor (Redmi K30 Ultra main camera).
+  *
+- * V4L2 subdev with the vendor preview mode: 4624x3472 RAW10 (on-sensor
+- * 2x2 binning, full field of view), 3-trio C-PHY, 30 fps.
++ * V4L2 subdev with three of the vendor's modes (below), RAW10, 3-trio
++ * C-PHY; the preview mode is 4624x3472 (on-sensor 2x2 binning, full field
++ * of view) at 30 fps.
+  * Rails (vendor imgsensor_cfg_table.c IMX682SUNNY + kd_camera_hw1 DT, read
+  * back in MIUI while streaming): FAN53870 L5 1.8 V ("AVDD"), L3 2.9 V
+  * ("DVDD" in the vendor table, the analog rail), vcamio DOVDD, GPIO133 for
+@@ -42,14 +43,61 @@
+ #define IMX682_REG_TEMP_CTL	0x0138
+ #define IMX682_REG_TEST_PATTERN	0x0600
+ 
+-#define IMX682_WIDTH		4624
+-#define IMX682_HEIGHT		3472
+-#define IMX682_PIXEL_RATE	1029000000
++/*
++ * Five modes, chosen by the frame size of the active format (set_fmt): the
++ * binned 4624x3472 at 30 fps, the vendor's "custom4", 9248x6944 quad Bayer
++ * at 7.8 fps (the sensor remosaics it to plain Bayer), and its "custom3",
++ * the binned frame's middle 2600 rows at 60 fps, and its "custom2", the
++ * whole field at 2312x1736 and 120 fps, and its "hs_video", the middle
++ * 3840x2160 of the binned frame at 1920x1080 and 240 fps. One sensor in
++ * the phone:
++ * the mode is a module-wide index (as a parameter: the mode to start in).
++ */
++enum { IMX682_MODE_BIN, IMX682_MODE_FULL, IMX682_MODE_60, IMX682_MODE_120, IMX682_MODE_240,
++       IMX682_NUM_MODES };
++
++static unsigned int mode;
++module_param(mode, uint, 0444);
++MODULE_PARM_DESC(mode, "the mode to start in: 0 4624x3472 binned, 1 9248x6944, 2 4624x2600 at 60 fps, 3 2312x1736 at 120 fps, 4 1920x1080 at 240 fps");
++
++struct imx682_mode {
++	u32 width, height;
++	u32 pixel_rate, line_len, frame_len;
++	const struct imx682_reg *regs;
++	unsigned int n_regs;
++};
++
++static const struct imx682_mode imx682_modes[IMX682_NUM_MODES] = {
++	[IMX682_MODE_BIN] = { 4624, 3472, 1029000000, 9432, 3636,
++			      imx682_preview, ARRAY_SIZE(imx682_preview) },
++	[IMX682_MODE_FULL] = { 9248, 6944, 567000000, 10288, 7030,
++			       imx682_full, ARRAY_SIZE(imx682_full) },
++	[IMX682_MODE_60] = { 4624, 2600, 855000000, 5144, 2770,
++			     imx682_custom3, ARRAY_SIZE(imx682_custom3) },
++	[IMX682_MODE_120] = { 2312, 1736, 609000000, 2728, 1860,
++			      imx682_custom2, ARRAY_SIZE(imx682_custom2) },
++	[IMX682_MODE_240] = { 1920, 1080, 807000000, 2728, 1232,
++			      imx682_hs_video, ARRAY_SIZE(imx682_hs_video) },
++};
++
++#define IMX682_MODE		(&imx682_modes[mode < IMX682_NUM_MODES ? mode : 0])
++#define IMX682_WIDTH		(IMX682_MODE->width)
++#define IMX682_HEIGHT		(IMX682_MODE->height)
++#define IMX682_PIXEL_RATE	(IMX682_MODE->pixel_rate)
+ #define IMX682_LINK_FREQ	492000000
+-#define IMX682_LINE_LEN		9432
+-#define IMX682_FRAME_LEN	3636
++#define IMX682_LINE_LEN		(IMX682_MODE->line_len)
++#define IMX682_FRAME_LEN	(IMX682_MODE->frame_len)
+ #define IMX682_FRAME_LEN_MAX	0xffff
+ #define IMX682_EXP_MARGIN	48
++/*
++ * Long exposures (the vendor driver's LONG_EXP, its limit 30.8 s): the
++ * exposure may be longer than the frame; the frame length follows it, and
++ * beyond 16 bits of lines both are counted in 2^n lines (0x3100).
++ */
++#define IMX682_REG_LSHIFT	0x3100
++#define IMX682_REG_FLL_AUTO	0x0350
++#define IMX682_EXP_MAX		(0x325aa0 - IMX682_EXP_MARGIN)
++#define IMX682_LONG_MARGIN	32
+ #define IMX682_EXP_MIN		9
+ #define IMX682_AGAIN_MIN	0
+ #define IMX682_AGAIN_MAX	1008	/* 64x */
+@@ -71,11 +119,18 @@
+ 	struct v4l2_ctrl_handler ctrls;
+ 	struct v4l2_ctrl *exposure;
+ 	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *hblank;
+ 	struct clk *mclk;
+ 	struct gpio_desc *reset;
+ 	struct regulator *avdd, *avdd2, *dovdd, *dvdd;
+ 	u16 chip_id;
+ 	bool streaming;
++	/* quad-Bayer sensitivity correction from the module's EEPROM */
++	u8 lshift;		/* the long exposure shift in the sensor */
++	struct delayed_work long_work;
++	u8 *qsc;
++	int qsc_state;		/* 0: not read yet, 1: in qsc, -1: none */
+ };
+ 
+ static inline struct imx682 *to_imx682(struct v4l2_subdev *sd)
+@@ -176,9 +231,85 @@
+ 	regulator_disable(s->avdd2);
+ }
+ 
+-/* vendor sensor_init() + preview_setting(), then the current controls */
++/*
++ * QSC, the per-module table that evens out the four pixels under each
++ * colour filter: the sensor's remosaic (the full mode) needs it. The vendor
++ * driver reads 3024 bytes from the module's EEPROM (0x50 on the sensor's
++ * bus, offset 0x1257; valid when 0x1255 = 1 and 0x1256 = 3) into the
++ * sensor's registers from 0xca00 before the full-size table, which switches
++ * the correction on (0x3621 = 1), and switches it off again when the EEPROM
++ * has none. With the correction on and no table loaded, flat areas came
++ * out in colour blotches and rings.
++ */
++#define IMX682_EEPROM_ADDR	0x50
++#define IMX682_QSC_FLAGS	0x1255
++#define IMX682_QSC_EEPROM	0x1257
++#define IMX682_QSC_SIZE		3024
++#define IMX682_QSC_REG		0xca00
++#define IMX682_REG_QSC_EN	0x3621
++
++static int imx682_eeprom_read(struct imx682 *s, u16 addr, u8 *buf, int len)
++{
++	u8 a[2] = { addr >> 8, addr & 0xff };
++	struct i2c_msg msg[2] = {
++		{ .addr = IMX682_EEPROM_ADDR, .len = 2, .buf = a },
++		{ .addr = IMX682_EEPROM_ADDR, .flags = I2C_M_RD, .len = len, .buf = buf },
++	};
++	int ret = i2c_transfer(s->client->adapter, msg, 2);
++
++	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static void imx682_read_qsc(struct imx682 *s)
++{
++	struct device *dev = &s->client->dev;
++	u8 flags[2] = { 0, 0 };
++	int i, ret;
++
++	s->qsc_state = -1;
++	ret = imx682_eeprom_read(s, IMX682_QSC_FLAGS, flags, 2);
++	if (ret || flags[0] != 0x01 || flags[1] != 0x03) {
++		dev_info(dev, "no QSC table in the EEPROM (%d, flags %02x %02x)\n",
++			 ret, flags[0], flags[1]);
++		return;
++	}
++	if (!s->qsc)
++		s->qsc = devm_kmalloc(dev, IMX682_QSC_SIZE, GFP_KERNEL);
++	if (!s->qsc)
++		return;
++	for (i = 0; i < IMX682_QSC_SIZE; i += 64) {
++		ret = imx682_eeprom_read(s, IMX682_QSC_EEPROM + i, s->qsc + i,
++					 min(64, IMX682_QSC_SIZE - i));
++		if (ret) {
++			dev_warn(dev, "QSC table: EEPROM read at %d: %d\n", i, ret);
++			return;
++		}
++	}
++	s->qsc_state = 1;
++	dev_info(dev, "QSC table read from the EEPROM\n");
++}
++
++static int imx682_write_qsc(struct imx682 *s)
++{
++	u8 buf[2 + 64];
++	int i, n, ret;
++
++	for (i = 0; i < IMX682_QSC_SIZE; i += n) {
++		n = min(64, IMX682_QSC_SIZE - i);
++		buf[0] = (IMX682_QSC_REG + i) >> 8;
++		buf[1] = (IMX682_QSC_REG + i) & 0xff;
++		memcpy(buf + 2, s->qsc + i, n);
++		ret = i2c_master_send(s->client, buf, 2 + n);
++		if (ret != 2 + n)
++			return ret < 0 ? ret : -EIO;
++	}
++	return 0;
++}
++
++/* vendor sensor_init() + the mode's table, then the current controls */
+ static int imx682_start(struct imx682 *s)
+ {
++	const bool full = mode == IMX682_MODE_FULL;
+ 	u8 fc = 0xff;
+ 	int ret, i;
+ 
+@@ -188,10 +319,25 @@
+ 	if (!ret)
+ 		ret = imx682_write(s, IMX682_REG_ORIENT, 0x00, 1);
+ 	if (!ret)
+-		ret = imx682_write_table(s, imx682_preview,
+-					 ARRAY_SIZE(imx682_preview));
++		ret = full ? 0 : imx682_write_table(s, IMX682_MODE->regs,
++						    IMX682_MODE->n_regs);
++	if (!ret && full) {
++		/* the sensor's registers are gone with its power: every start */
++		if (!s->qsc_state)
++			imx682_read_qsc(s);
++		if (s->qsc_state == 1) {
++			msleep(20);
++			ret = imx682_write_qsc(s);
++			if (ret)
++				dev_warn(&s->client->dev, "QSC table write: %d\n", ret);
++		}
++		ret = imx682_write_table(s, imx682_full, ARRAY_SIZE(imx682_full));
++		if (!ret && s->qsc_state != 1)
++			ret = imx682_write(s, IMX682_REG_QSC_EN, 0x00, 1);
++	}
+ 	if (ret)
+ 		return ret;
++	s->lshift = 0;
+ 	s->streaming = true;		/* let the control writes through */
+ 	ret = __v4l2_ctrl_handler_setup(&s->ctrls);
+ 	if (ret)
+@@ -210,17 +356,32 @@
+ 	return 0;
+ }
+ 
++/* the long exposure runs: the frame after it is an ordinary one again */
++static void imx682_long_work(struct work_struct *work)
++{
++	struct imx682 *s = container_of(to_delayed_work(work), struct imx682, long_work);
++	u32 fl;
++
++	mutex_lock(s->ctrls.lock);
++	if (s->streaming) {
++		fl = IMX682_HEIGHT + s->vblank->val;
++		imx682_write(s, IMX682_REG_HOLD, 0x01, 1);
++		if (s->lshift)
++			imx682_write(s, IMX682_REG_LSHIFT, 0x00, 1);
++		imx682_write(s, IMX682_REG_FRAME_LEN, fl, 2);
++		imx682_write(s, IMX682_REG_EXPOSURE, fl - IMX682_EXP_MARGIN, 2);
++		imx682_write(s, IMX682_REG_HOLD, 0x00, 1);
++		s->lshift = 0;
++	}
++	mutex_unlock(s->ctrls.lock);
++}
++
+ static int imx682_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct imx682 *s = container_of(ctrl->handler, struct imx682, ctrls);
+-	int ret;
+-
+-	if (ctrl->id == V4L2_CID_VBLANK) {
+-		s64 max = IMX682_HEIGHT + ctrl->val - IMX682_EXP_MARGIN;
++	u32 base, real, wait;
++	int ret = 0;
+ 
+-		__v4l2_ctrl_modify_range(s->exposure, IMX682_EXP_MIN, max, 1,
+-					 min_t(s64, s->exposure->default_value, max));
+-	}
+ 	if (!s->streaming)
+ 		return 0;
+ 
+@@ -239,17 +400,57 @@
+ 	if (ret)
+ 		return ret;
+ 	switch (ctrl->id) {
+-	case V4L2_CID_EXPOSURE:
+-		ret = imx682_write(s, IMX682_REG_EXPOSURE, ctrl->val, 2);
+-		break;
+ 	case V4L2_CID_ANALOGUE_GAIN:
+ 		ret = imx682_write(s, IMX682_REG_AGAIN, ctrl->val, 2);
+ 		break;
+-	case V4L2_CID_VBLANK:
+-		ret = imx682_write(s, IMX682_REG_FRAME_LEN,
+-				   IMX682_HEIGHT + ctrl->val, 2);
++	case V4L2_CID_EXPOSURE:
++	case V4L2_CID_VBLANK: {
++		u32 exp = ctrl->id == V4L2_CID_EXPOSURE ? ctrl->val : s->exposure->val;
++		u32 fl = IMX682_HEIGHT +
++			 (ctrl->id == V4L2_CID_VBLANK ? ctrl->val : s->vblank->val);
++		u8 shift = 0;
++
++		while (exp + IMX682_LONG_MARGIN > IMX682_FRAME_LEN_MAX) {
++			exp >>= 1;
++			shift++;
++		}
++		if (shift)
++			fl = exp + IMX682_LONG_MARGIN;
++		else if (exp + IMX682_EXP_MARGIN > fl)
++			fl = exp + IMX682_EXP_MARGIN;
++		if (shift != s->lshift)
++			ret = imx682_write(s, IMX682_REG_LSHIFT, shift & 7, 1);
++		if (!ret)
++			ret = imx682_write(s, IMX682_REG_FRAME_LEN, fl, 2);
++		if (!ret)
++			ret = imx682_write(s, IMX682_REG_EXPOSURE, exp, 2);
++		if (!ret)
++			s->lshift = shift;
++		/*
++		 * A long exposure is for one frame (a still): the sensor
++		 * would start a second one before its user has seen the
++		 * first and could ask for a short one again. Once it runs,
++		 * the registers go back to the frame's own length for the
++		 * frame after it; the control keeps the long value until it
++		 * is set again. Not before the sensor has started all the
++		 * rows' exposure, though: written during that (the first
++		 * margin + frame height lines of the long frame, which
++		 * begins up to two frames from now) the shift applies at
++		 * once and the rows get 0.5 s instead (black pictures, now
++		 * and then). Exposures too short to wait that long repeat.
++		 */
++		base = IMX682_HEIGHT + s->vblank->val;
++		real = ctrl->id == V4L2_CID_EXPOSURE ? ctrl->val : s->exposure->val;
++		wait = 3 * base + (IMX682_LONG_MARGIN << shift);
++		if (real > wait + 3 * base)
++			mod_delayed_work(system_wq, &s->long_work,
++					 msecs_to_jiffies(div_u64((u64)wait * IMX682_LINE_LEN * 1000,
++								  IMX682_PIXEL_RATE) + 20));
++		else
++			cancel_delayed_work(&s->long_work);
+ 		break;
+ 	}
++	}
+ 	imx682_write(s, IMX682_REG_HOLD, 0x00, 1);
+ 	return ret;
+ }
+@@ -275,6 +476,7 @@
+ 			}
+ 		}
+ 	} else if (!enable && s->streaming) {
++		cancel_delayed_work(&s->long_work);
+ 		imx682_write(s, IMX682_REG_STREAM, 0x00, 1);
+ 		usleep_range(5000, 5500);
+ 		imx682_power_off(s);
+@@ -284,10 +486,10 @@
+ 	return ret;
+ }
+ 
+-static void imx682_fill_fmt(struct v4l2_mbus_framefmt *fmt)
++static void imx682_fill_fmt(struct v4l2_mbus_framefmt *fmt, unsigned int m)
+ {
+-	fmt->width = IMX682_WIDTH;
+-	fmt->height = IMX682_HEIGHT;
++	fmt->width = imx682_modes[m].width;
++	fmt->height = imx682_modes[m].height;
+ 	fmt->code = MEDIA_BUS_FMT_SRGGB10_1X10;
+ 	fmt->field = V4L2_FIELD_NONE;
+ 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+@@ -301,7 +503,9 @@
+ {
+ 	struct v4l2_rect *crop = v4l2_subdev_state_get_crop(state, 0);
+ 
+-	imx682_fill_fmt(v4l2_subdev_state_get_format(state, 0));
++	if (mode >= IMX682_NUM_MODES)
++		mode = 0;
++	imx682_fill_fmt(v4l2_subdev_state_get_format(state, 0), mode);
+ 	*crop = (struct v4l2_rect){ 0, 0, IMX682_WIDTH, IMX682_HEIGHT };
+ 	return 0;
+ }
+@@ -320,19 +524,61 @@
+ 				  struct v4l2_subdev_state *state,
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
+-	if (fse->index || fse->code != MEDIA_BUS_FMT_SRGGB10_1X10)
++	if (fse->index >= IMX682_NUM_MODES || fse->code != MEDIA_BUS_FMT_SRGGB10_1X10)
+ 		return -EINVAL;
+-	fse->min_width = fse->max_width = IMX682_WIDTH;
+-	fse->min_height = fse->max_height = IMX682_HEIGHT;
++	fse->min_width = fse->max_width = imx682_modes[fse->index].width;
++	fse->min_height = fse->max_height = imx682_modes[fse->index].height;
+ 	return 0;
+ }
+ 
+-/* one mode: any request gets it */
++/* the control ranges of the current mode; with the control handler's lock held */
++static void imx682_mode_ctrls(struct imx682 *s)
++{
++	int vblank = IMX682_FRAME_LEN - IMX682_HEIGHT;
++	int hblank = IMX682_LINE_LEN - IMX682_WIDTH;
++
++	__v4l2_ctrl_modify_range(s->pixel_rate, IMX682_PIXEL_RATE, IMX682_PIXEL_RATE, 1,
++				 IMX682_PIXEL_RATE);
++	__v4l2_ctrl_s_ctrl_int64(s->pixel_rate, IMX682_PIXEL_RATE);
++	__v4l2_ctrl_modify_range(s->hblank, hblank, hblank, 1, hblank);
++	__v4l2_ctrl_s_ctrl(s->hblank, hblank);
++	__v4l2_ctrl_modify_range(s->vblank, vblank, IMX682_FRAME_LEN_MAX - IMX682_HEIGHT, 1,
++				 vblank);
++	__v4l2_ctrl_s_ctrl(s->vblank, vblank);
++	/* the exposure's range does not follow the frame: long exposures stretch it */
++}
++
++/*
++ * The mode whose frame the request names; any other size: the full mode
++ * for one wider or taller than the binned frame, else the binned one.
++ */
+ static int imx682_set_fmt(struct v4l2_subdev *sd,
+ 			  struct v4l2_subdev_state *state,
+ 			  struct v4l2_subdev_format *fmt)
+ {
+-	imx682_fill_fmt(&fmt->format);
++	struct imx682 *s = container_of(sd, struct imx682, sd);
++	unsigned int want, i;
++
++	want = fmt->format.width > imx682_modes[IMX682_MODE_BIN].width ||
++	       fmt->format.height > imx682_modes[IMX682_MODE_BIN].height
++		? IMX682_MODE_FULL : IMX682_MODE_BIN;
++	for (i = 0; i < IMX682_NUM_MODES; i++)
++		if (fmt->format.width == imx682_modes[i].width &&
++		    fmt->format.height == imx682_modes[i].height)
++			want = i;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		if (s->streaming && want != mode)
++			return -EBUSY;
++		if (want != mode) {
++			mode = want;
++			/* the state lock is the control handler's */
++			imx682_mode_ctrls(s);
++			*v4l2_subdev_state_get_crop(state, 0) =
++				(struct v4l2_rect){ 0, 0, IMX682_WIDTH, IMX682_HEIGHT };
++		}
++	}
++	imx682_fill_fmt(&fmt->format, want);
+ 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
+ 	return 0;
+ }
+@@ -384,25 +630,23 @@
+ 	int ret;
+ 
+ 	v4l2_ctrl_handler_init(h, 10);
+-	ctrl = v4l2_ctrl_new_std(h, ops, V4L2_CID_PIXEL_RATE, IMX682_PIXEL_RATE,
+-				 IMX682_PIXEL_RATE, 1, IMX682_PIXEL_RATE);
++	s->pixel_rate = v4l2_ctrl_new_std(h, ops, V4L2_CID_PIXEL_RATE, IMX682_PIXEL_RATE,
++					  IMX682_PIXEL_RATE, 1, IMX682_PIXEL_RATE);
+ 	ctrl = v4l2_ctrl_new_int_menu(h, ops, V4L2_CID_LINK_FREQ, 0, 0,
+ 				      imx682_link_freqs);
+ 	if (ctrl)
+ 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+-	ctrl = v4l2_ctrl_new_std(h, ops, V4L2_CID_HBLANK,
+-				 IMX682_LINE_LEN - IMX682_WIDTH,
+-				 IMX682_LINE_LEN - IMX682_WIDTH, 1,
+-				 IMX682_LINE_LEN - IMX682_WIDTH);
+-	if (ctrl)
+-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	s->hblank = v4l2_ctrl_new_std(h, ops, V4L2_CID_HBLANK,
++				      IMX682_LINE_LEN - IMX682_WIDTH,
++				      IMX682_LINE_LEN - IMX682_WIDTH, 1,
++				      IMX682_LINE_LEN - IMX682_WIDTH);
++	if (s->hblank)
++		s->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 	s->vblank = v4l2_ctrl_new_std(h, ops, V4L2_CID_VBLANK, vblank,
+ 				      IMX682_FRAME_LEN_MAX - IMX682_HEIGHT, 1,
+ 				      vblank);
+ 	s->exposure = v4l2_ctrl_new_std(h, ops, V4L2_CID_EXPOSURE,
+-					IMX682_EXP_MIN,
+-					IMX682_FRAME_LEN - IMX682_EXP_MARGIN,
+-					1, 0x3d0);
++					IMX682_EXP_MIN, IMX682_EXP_MAX, 1, 0x3d0);
+ 	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, IMX682_AGAIN_MIN,
+ 			  IMX682_AGAIN_MAX, 1, IMX682_AGAIN_MIN);
+ 	v4l2_ctrl_new_std_menu_items(h, ops, V4L2_CID_TEST_PATTERN,
+@@ -467,6 +711,7 @@
+ 	s->sd.internal_ops = &imx682_internal_ops;
+ 	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+ 	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	INIT_DELAYED_WORK(&s->long_work, imx682_long_work);
+ 	ret = imx682_init_controls(s);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "controls\n");
+@@ -500,6 +745,7 @@
+ 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+ 	struct imx682 *s = to_imx682(sd);
+ 
++	cancel_delayed_work_sync(&s->long_work);
+ 	v4l2_async_unregister_subdev(sd);
+ 	v4l2_subdev_cleanup(sd);
+ 	media_entity_cleanup(&sd->entity);
+--- a/drivers/camera/imx682_regs.h	2026-11-18 00:54:55.766590234 +0100
++++ b/drivers/camera/imx682_regs.h	2026-11-18 13:02:26.330447010 +0100
+@@ -726,6 +726,162 @@
+ 	{ 0x3093, 0x01 },
+ };
+ 
++/* imx682sunny_custom3_setting: 74 writes */
++static const struct imx682_reg imx682_custom3[] = {
++	{ 0x0112, 0x0a },
++	{ 0x0113, 0x0a },
++	{ 0x0114, 0x02 },
++	{ 0x0342, 0x14 },
++	{ 0x0343, 0x18 },
++	{ 0x0340, 0x0a },
++	{ 0x0341, 0xd2 },
++	{ 0x0344, 0x00 },
++	{ 0x0345, 0x00 },
++	{ 0x0346, 0x03 },
++	{ 0x0347, 0x60 },
++	{ 0x0348, 0x24 },
++	{ 0x0349, 0x1f },
++	{ 0x034a, 0x17 },
++	{ 0x034b, 0xbf },
++	{ 0x0900, 0x01 },
++	{ 0x0901, 0x22 },
++	{ 0x0902, 0x08 },
++	{ 0x30d8, 0x00 },
++	{ 0x3200, 0x41 },
++	{ 0x3201, 0x41 },
++	{ 0x0408, 0x00 },
++	{ 0x0409, 0x00 },
++	{ 0x040a, 0x00 },
++	{ 0x040b, 0x04 },
++	{ 0x040c, 0x12 },
++	{ 0x040d, 0x10 },
++	{ 0x040e, 0x0a },
++	{ 0x040f, 0x28 },
++	{ 0x034c, 0x12 },
++	{ 0x034d, 0x10 },
++	{ 0x034e, 0x0a },
++	{ 0x034f, 0x28 },
++	{ 0x0301, 0x08 },
++	{ 0x0303, 0x02 },
++	{ 0x0305, 0x04 },
++	{ 0x0306, 0x01 },
++	{ 0x0307, 0x1d },
++	{ 0x030b, 0x01 },
++	{ 0x030d, 0x04 },
++	{ 0x030e, 0x00 },
++	{ 0x030f, 0xd6 },
++	{ 0x0310, 0x01 },
++	{ 0x30d9, 0x01 },
++	{ 0x32d5, 0x00 },
++	{ 0x32d6, 0x00 },
++	{ 0x401e, 0x00 },
++	{ 0x40b8, 0x01 },
++	{ 0x40b9, 0xfe },
++	{ 0x40bc, 0x00 },
++	{ 0x40bd, 0xcc },
++	{ 0x40be, 0x00 },
++	{ 0x40bf, 0xcc },
++	{ 0x41a4, 0x00 },
++	{ 0x5a09, 0x01 },
++	{ 0x5a17, 0x01 },
++	{ 0x5a25, 0x01 },
++	{ 0x5a33, 0x01 },
++	{ 0x98d7, 0xb4 },
++	{ 0x98d8, 0x8c },
++	{ 0x98d9, 0x0a },
++	{ 0x99c4, 0x16 },
++	{ 0x0202, 0x0a },
++	{ 0x0203, 0xa2 },
++	{ 0x0204, 0x00 },
++	{ 0x0205, 0x00 },
++	{ 0x020e, 0x01 },
++	{ 0x020f, 0x00 },
++	{ 0x4018, 0x00 },
++	{ 0x4019, 0x00 },
++	{ 0x401a, 0x00 },
++	{ 0x401b, 0x00 },
++	{ 0x3400, 0x02 },
++	{ 0x3093, 0x00 },
++};
++
++/* imx682sunny_hs_video_setting: 74 writes */
++static const struct imx682_reg imx682_hs_video[] = {
++	{ 0x0112, 0x0a },
++	{ 0x0113, 0x0a },
++	{ 0x0114, 0x02 },
++	{ 0x0342, 0x0a },
++	{ 0x0343, 0xa8 },
++	{ 0x0340, 0x04 },
++	{ 0x0341, 0xd0 },
++	{ 0x0344, 0x00 },
++	{ 0x0345, 0x00 },
++	{ 0x0346, 0x05 },
++	{ 0x0347, 0x20 },
++	{ 0x0348, 0x24 },
++	{ 0x0349, 0x1f },
++	{ 0x034a, 0x15 },
++	{ 0x034b, 0xff },
++	{ 0x0900, 0x01 },
++	{ 0x0901, 0x44 },
++	{ 0x0902, 0x08 },
++	{ 0x30d8, 0x00 },
++	{ 0x3200, 0x43 },
++	{ 0x3201, 0x43 },
++	{ 0x0408, 0x00 },
++	{ 0x0409, 0xc4 },
++	{ 0x040a, 0x00 },
++	{ 0x040b, 0x00 },
++	{ 0x040c, 0x07 },
++	{ 0x040d, 0x80 },
++	{ 0x040e, 0x04 },
++	{ 0x040f, 0x38 },
++	{ 0x034c, 0x07 },
++	{ 0x034d, 0x80 },
++	{ 0x034e, 0x04 },
++	{ 0x034f, 0x38 },
++	{ 0x0301, 0x08 },
++	{ 0x0303, 0x02 },
++	{ 0x0305, 0x04 },
++	{ 0x0306, 0x01 },
++	{ 0x0307, 0x0d },
++	{ 0x030b, 0x01 },
++	{ 0x030d, 0x04 },
++	{ 0x030e, 0x00 },
++	{ 0x030f, 0xba },
++	{ 0x0310, 0x01 },
++	{ 0x30d9, 0x01 },
++	{ 0x32d5, 0x00 },
++	{ 0x32d6, 0x00 },
++	{ 0x401e, 0x4d },
++	{ 0x40b8, 0x00 },
++	{ 0x40b9, 0x32 },
++	{ 0x40bc, 0x00 },
++	{ 0x40bd, 0x08 },
++	{ 0x40be, 0x00 },
++	{ 0x40bf, 0x08 },
++	{ 0x41a4, 0x00 },
++	{ 0x5a09, 0x00 },
++	{ 0x5a17, 0x00 },
++	{ 0x5a25, 0x00 },
++	{ 0x5a33, 0x00 },
++	{ 0x98d7, 0xb4 },
++	{ 0x98d8, 0x8c },
++	{ 0x98d9, 0x0a },
++	{ 0x99c4, 0x16 },
++	{ 0x0202, 0x04 },
++	{ 0x0203, 0xa0 },
++	{ 0x0204, 0x00 },
++	{ 0x0205, 0x00 },
++	{ 0x020e, 0x01 },
++	{ 0x020f, 0x00 },
++	{ 0x4018, 0x00 },
++	{ 0x4019, 0x00 },
++	{ 0x401a, 0x00 },
++	{ 0x401b, 0x00 },
++	{ 0x3400, 0x02 },
++	{ 0x3093, 0x00 },
++};
++
+ /* imx682sunny_custom2_setting: 74 writes */
+ static const struct imx682_reg imx682_custom2[] = {
+ 	{ 0x0112, 0x0a },
+@@ -795,6 +951,84 @@
+ 	{ 0x0204, 0x00 },
+ 	{ 0x0205, 0x00 },
+ 	{ 0x020e, 0x01 },
++	{ 0x020f, 0x00 },
++	{ 0x4018, 0x00 },
++	{ 0x4019, 0x00 },
++	{ 0x401a, 0x00 },
++	{ 0x401b, 0x00 },
++	{ 0x3400, 0x02 },
++	{ 0x3093, 0x00 },
++};
++
++/* imx682sunny_custom4_setting (9248x6944 quad Bayer, 7.8 fps): 74 writes */
++static const struct imx682_reg imx682_full[] = {
++	{ 0x0112, 0x0a },
++	{ 0x0113, 0x0a },
++	{ 0x0114, 0x02 },
++	{ 0x0342, 0x28 },
++	{ 0x0343, 0x30 },
++	{ 0x0340, 0x1b },
++	{ 0x0341, 0x76 },
++	{ 0x0344, 0x00 },
++	{ 0x0345, 0x00 },
++	{ 0x0346, 0x00 },
++	{ 0x0347, 0x00 },
++	{ 0x0348, 0x24 },
++	{ 0x0349, 0x1f },
++	{ 0x034a, 0x1b },
++	{ 0x034b, 0x1f },
++	{ 0x0900, 0x00 },
++	{ 0x0901, 0x11 },
++	{ 0x0902, 0x0a },
++	{ 0x30d8, 0x00 },
++	{ 0x3200, 0x01 },
++	{ 0x3201, 0x01 },
++	{ 0x0408, 0x00 },
++	{ 0x0409, 0x00 },
++	{ 0x040a, 0x00 },
++	{ 0x040b, 0x00 },
++	{ 0x040c, 0x24 },
++	{ 0x040d, 0x20 },
++	{ 0x040e, 0x1b },
++	{ 0x040f, 0x20 },
++	{ 0x034c, 0x24 },
++	{ 0x034d, 0x20 },
++	{ 0x034e, 0x1b },
++	{ 0x034f, 0x20 },
++	{ 0x0301, 0x08 },
++	{ 0x0303, 0x02 },
++	{ 0x0305, 0x04 },
++	{ 0x0306, 0x00 },
++	{ 0x0307, 0xbd },
++	{ 0x030b, 0x02 },
++	{ 0x030d, 0x04 },
++	{ 0x030e, 0x01 },
++	{ 0x030f, 0x0a },
++	{ 0x0310, 0x01 },
++	{ 0x30d9, 0x01 },
++	{ 0x32d5, 0x01 },
++	{ 0x32d6, 0x01 },
++	{ 0x401e, 0x00 },
++	{ 0x40b8, 0x02 },
++	{ 0x40b9, 0x1c },
++	{ 0x40bc, 0x00 },
++	{ 0x40bd, 0xb0 },
++	{ 0x40be, 0x00 },
++	{ 0x40bf, 0xb0 },
++	{ 0x41a4, 0x00 },
++	{ 0x5a09, 0x01 },
++	{ 0x5a17, 0x01 },
++	{ 0x5a25, 0x01 },
++	{ 0x5a33, 0x01 },
++	{ 0x98d7, 0x14 },
++	{ 0x98d8, 0x14 },
++	{ 0x98d9, 0x00 },
++	{ 0x99c4, 0x00 },
++	{ 0x0202, 0x1b },
++	{ 0x0203, 0x46 },
++	{ 0x0204, 0x00 },
++	{ 0x0205, 0x00 },
++	{ 0x020e, 0x01 },
+ 	{ 0x020f, 0x00 },
+ 	{ 0x4018, 0x00 },
+ 	{ 0x4019, 0x00 },
+--- a/drivers/camera/cezanne_camsv.c	2026-11-18 00:54:55.941591665 +0100
++++ b/drivers/camera/cezanne_camsv.c	2026-11-18 13:02:26.330900945 +0100
+@@ -24,7 +24,12 @@
+  * seninf and MIPI RX are programmed from register snapshots of MIUI's
+  * previews (replay_*.h, mainline/camera/dumps); CAMSV from the vendor HAL
+  * (libimageio_plat_drv.so CAMSV_TOP_CTRL / DMAO_CAMSV_B / CAMSV_BUF_CTRL).
+- * Seninf muxes run at 1 pixel/clock (CAMSV gives IMGO errors at 2), CAMSV
++ * Seninf muxes run at 1 pixel/clock (pixel mode 0), which carries the
++ * sensors' 30 fps modes; the main channel runs in pixel mode 2 as MIUI sets
++ * its CAMSV engines up (mux CTRL_1 [9:8] = 2, PAK [6:5] = 2 and TG
++ * SEN_MODE bit 13: all three or IMGO errors; the cam mux check 2 as well):
++ * the IMX682's 60 fps mode (880 Mpixel/s) overran the mux FIFO at 1
++ * pixel/clock. CAMSV
+  * writes RAW10 as 16 bits per pixel (FMT_SEL 1, PAK 13; PAK 9 would pack it
+  * MediaTek style, 4 pixels in 5 bytes as one little-endian bit stream,
+  * which nothing reads) or RAW8 (FMT_SEL 0, PAK 8: the top 8 of the 10
+@@ -112,6 +117,7 @@
+ #define   PAK_RAW10_UNPACKED	13	/* 16 bits per pixel, LSB aligned (FMT_SEL 1) */
+ #define CAMSV_TG_SEN_MODE	0x0130
+ #define   SEN_MODE_CMOS_EN	BIT(0)
++#define   SEN_MODE_PIX_MODE2	BIT(13)	/* set by MIUI with pixel mode 2 */
+ #define   SEN_MODE_TIME_STP_EN	BIT(16)
+ #define CAMSV_TG_VF_CON		0x0134
+ #define CAMSV_TG_GRAB_PXL	0x0138
+@@ -127,6 +133,17 @@
+ #define CAMSV_IMGO_YSIZE	0x0434
+ #define CAMSV_IMGO_STRIDE	0x0438
+ /*
++ * The DMA FIFO's thresholds for asking the bus for priority, as MIUI's
++ * dumps show them on a streaming engine (the reset values are 0x00800080
++ * for both). With those left alone the IMX682's 60 fps mode (1.4 GB/s)
++ * lost every fifth frame while the encoder and the display were at work
++ * too (the frame count went on, no buffer came back); none with these.
++ */
++#define CAMSV_IMGO_CON2		0x0440
++#define   IMGO_CON2_MIUI	0x00400030
++#define CAMSV_IMGO_CON3		0x0444
++#define   IMGO_CON3_MIUI	0x00200010
++/*
+  * The CAMSV writes something to the address in 0x804 once per frame (frame
+  * header / timestamp?), on IMGO's larb port: at 0 that is an IOMMU fault per
+  * frame (or a write to physical 0 in MMU bypass). It gets a scratch buffer.
+@@ -170,8 +187,13 @@
+ 	u8 receiver;		/* SENINFn - 1 */
+ 	u8 seninf_mux;		/* seninf mux n - 1 */
+ 	u32 width, height, code;
++	u32 width2, height2;	/* a second, larger sensor mode (0: none) */
++	u32 width3, height3;	/* a third one, within the first (0: none) */
++	u32 width4, height4;	/* and a fourth */
++	u32 width5, height5;	/* and a fifth */
+ 	u32 pixfmt, pixfmt8;	/* 10 bits in 16, 8 bits */
+ 	bool own_engine;	/* streams next to another channel: CAMSV3 */
++	bool pix_mode2;		/* pixel mode 2 instead of 1 pixel/clock */
+ };
+ 
+ static const struct cam_chan_cfg cam_chan_cfgs[CAM_NUM_CHANNELS] = {
+@@ -192,6 +214,16 @@
+ 		.n_seninf = ARRAY_SIZE(replay_main_seninf),
+ 		.receiver = 6, .seninf_mux = 1,
+ 		.width = 4624, .height = 3472,
++		/* the IMX682's quad-Bayer mode, 7.8 fps: the same receiver settings */
++		.width2 = 9248, .height2 = 6944,
++		/* its 60 fps mode (a third more symbols a second: the same again,
++		 * but more than 1 pixel/clock carries) */
++		.width3 = 4624, .height3 = 2600,
++		/* and its 120 fps one */
++		.width4 = 2312, .height4 = 1736,
++		/* and its 240 fps one */
++		.width5 = 1920, .height5 = 1080,
++		.pix_mode2 = true,
+ 		.code = MEDIA_BUS_FMT_SRGGB10_1X10, .pixfmt = V4L2_PIX_FMT_SRGGB10, .pixfmt8 = V4L2_PIX_FMT_SRGGB8,
+ 	}, {
+ 		.name = "uw",
+@@ -240,6 +272,7 @@
+ 	int irq;
+ 	bool powered;
+ 	bool raw8;		/* the 8-bit format is selected */
++	u32 width, height;	/* the selected sensor mode's frame */
+ 	bool paused;		/* streaming, halted for system sleep */
+ 
+ 	struct video_device vdev;
+@@ -299,12 +332,12 @@
+ /* the selected format: 10 bits in 16, or the top 8 */
+ static unsigned int cam_line_bytes(const struct cam_chan *ch)
+ {
+-	return ch->cfg->width * (ch->raw8 ? 1 : 2);
++	return ch->width * (ch->raw8 ? 1 : 2);
+ }
+ 
+ static unsigned int cam_sizeimage(const struct cam_chan *ch)
+ {
+-	return CAM_STRIDE(cam_line_bytes(ch)) * ch->cfg->height;
++	return CAM_STRIDE(cam_line_bytes(ch)) * ch->height;
+ }
+ 
+ /*
+@@ -331,7 +364,7 @@
+ /* offset of the marker at the end of the last line */
+ static unsigned int cam_mark_last(const struct cam_chan *ch)
+ {
+-	return CAM_STRIDE(cam_line_bytes(ch)) * (ch->cfg->height - 1) +
++	return CAM_STRIDE(cam_line_bytes(ch)) * (ch->height - 1) +
+ 	       cam_line_bytes(ch) - CAM_MARK_BYTES;
+ }
+ 
+@@ -501,6 +534,8 @@
+ 	struct cezanne_cam *c = ch->cam;
+ 	void __iomem *sv = ch->camsv;
+ 	unsigned int m = cfg->seninf_mux, cm = ENGINE_CAM_MUX(ch->sv);
++	const u32 pm = cfg->pix_mode2 ? 2 : 0;
++	const u32 sen_mode = SEN_MODE_TIME_STP_EN | (pm ? SEN_MODE_PIX_MODE2 : 0);
+ 	int i;
+ 
+ 	/* CAMSV0: physical DMA addresses, no IOMMU page table for this port */
+@@ -514,10 +549,10 @@
+ 	for (i = 0; i < cfg->n_seninf; i++)
+ 		writel(cfg->seninf[i].val, c->seninf + cfg->seninf[i].ofs);
+ 
+-	/* seninf mux <- receiver, 1 pixel/clock, reset */
++	/* seninf mux <- receiver, pixel mode, reset */
+ 	cam_rmw(c->seninf + SENINF_MUX_SRC(m), 0xff << (8 * (m % 4)),
+ 		cfg->receiver << (8 * (m % 4)));
+-	writel(0x001f0008, c->seninf + SENINF_MUX_CTRL_1(m));
++	writel(0x001f0008 | pm << 8, c->seninf + SENINF_MUX_CTRL_1(m));
+ 	writel(0x7, c->seninf + SENINF_MUX_CTRL_0(m));
+ 	writel(0x1, c->seninf + SENINF_MUX_CTRL_0(m));
+ 
+@@ -525,8 +560,8 @@
+ 	cam_rmw(c->seninf + CAM_MUX_CTRL(cm), 0xf << (8 * (cm % 4)),
+ 		m << (8 * (cm % 4)));
+ 	writel(0, c->seninf + CAM_MUX_OPT(cm));
+-	writel(0, c->seninf + CAM_MUX_CHK_CTL_0(cm));
+-	writel(cfg->height << 16 | cfg->width, c->seninf + CAM_MUX_CHK_CTL_1(cm));
++	writel(pm, c->seninf + CAM_MUX_CHK_CTL_0(cm));
++	writel(ch->height << 16 | ch->width, c->seninf + CAM_MUX_CHK_CTL_1(cm));
+ 	cam_rmw(c->seninf + CAM_MUX_EN, 0, BIT(cm));
+ 	mutex_unlock(&c->power_lock);
+ 
+@@ -535,27 +570,29 @@
+ 	writel(0x0, sv + CAMSV_SW_CTL);
+ 	writel(0x1, sv + CAMSV_SW_CTL);
+ 	writel(0x0, sv + CAMSV_SW_CTL);
+-	writel(SEN_MODE_TIME_STP_EN, sv + CAMSV_TG_SEN_MODE);
+-	writel(cfg->width << 16, sv + CAMSV_TG_GRAB_PXL);
+-	writel(cfg->height << 16, sv + CAMSV_TG_GRAB_LIN);
++	writel(sen_mode, sv + CAMSV_TG_SEN_MODE);
++	writel(ch->width << 16, sv + CAMSV_TG_GRAB_PXL);
++	writel(ch->height << 16, sv + CAMSV_TG_GRAB_LIN);
+ 	writel(0, sv + CAMSV_TG_PATH_CFG);
+ 	readl(sv + CAMSV_INT_STATUS);
+ 	writel(INT_VS1 | INT_SOF | INT_PASS1_DONE | INT_ERRORS,
+ 	       sv + CAMSV_INT_EN);
+ 	writel(ch->raw8 ? 0 : 1, sv + CAMSV_FMT_SEL);
+ 	writel(0x8005, sv + CAMSV_CLK_EN);	/* TG, PAK, DMA */
+-	writel(ch->raw8 ? PAK_RAW8 : PAK_RAW10_UNPACKED, sv + CAMSV_PAK);
++	writel((ch->raw8 ? PAK_RAW8 : PAK_RAW10_UNPACKED) | pm << 5, sv + CAMSV_PAK);
+ 	writel(0x000e0010, sv + 0x02d0);	/* vendor [20:16] = 0xe */
+ 	writel(0, sv + 0x0058);			/* vendor clears bit 7 */
+ 	writel(0xffffffff, sv + 0x07c4);
+ 	writel(1, sv + CAMSV_DMA_DB_EN);
+ 	writel(0, sv + CAMSV_IMGO_OFST);
+ 	writel(cam_line_bytes(ch) - 1, sv + CAMSV_IMGO_XSIZE);
+-	writel(cfg->height - 1, sv + CAMSV_IMGO_YSIZE);
++	writel(ch->height - 1, sv + CAMSV_IMGO_YSIZE);
+ 	writel(lower_32_bits(c->scratch_dma), sv + CAMSV_FRAME_WRITE_BASE);
+ 	writel(CAM_STRIDE(cam_line_bytes(ch)), sv + CAMSV_IMGO_STRIDE);
++	writel(IMGO_CON2_MIUI, sv + CAMSV_IMGO_CON2);
++	writel(IMGO_CON3_MIUI, sv + CAMSV_IMGO_CON3);
+ 	writel(MODULE_DEFAULT | MODULE_TG_EN | MODULE_PAK_EN, sv + CAMSV_MODULE_EN);
+-	writel(SEN_MODE_TIME_STP_EN | SEN_MODE_CMOS_EN, sv + CAMSV_TG_SEN_MODE);
++	writel(sen_mode | SEN_MODE_CMOS_EN, sv + CAMSV_TG_SEN_MODE);
+ 	writel(MODULE_DEFAULT | MODULE_TG_EN | MODULE_PAK_EN | MODULE_IMGO_EN,
+ 	       sv + CAMSV_MODULE_EN);
+ 	writel(FBC_MODE, sv + CAMSV_FBC_IMGO_CTL1);
+@@ -823,24 +860,29 @@
+  * V4L2 video node (MC-centric: the format is fixed by the sensor mode)
+  */
+ 
+-static void cam_fill_pix(struct cam_chan *ch, struct v4l2_pix_format *pix,
+-			 bool raw8)
++static void cam_fill_pix_size(const struct cam_chan_cfg *cfg, u32 width, u32 height,
++			      struct v4l2_pix_format *pix, bool raw8)
+ {
+-	const struct cam_chan_cfg *cfg = ch->cfg;
+-	unsigned int line = cfg->width * (raw8 ? 1 : 2);
++	unsigned int line = width * (raw8 ? 1 : 2);
+ 
+-	pix->width = cfg->width;
+-	pix->height = cfg->height;
++	pix->width = width;
++	pix->height = height;
+ 	pix->pixelformat = raw8 ? cfg->pixfmt8 : cfg->pixfmt;
+ 	pix->field = V4L2_FIELD_NONE;
+ 	pix->bytesperline = CAM_STRIDE(line);
+-	pix->sizeimage = CAM_STRIDE(line) * cfg->height;
++	pix->sizeimage = CAM_STRIDE(line) * height;
+ 	pix->colorspace = V4L2_COLORSPACE_RAW;
+ 	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+ 	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+ 	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+ }
+ 
++static void cam_fill_pix(struct cam_chan *ch, struct v4l2_pix_format *pix,
++			 bool raw8)
++{
++	cam_fill_pix_size(ch->cfg, ch->width, ch->height, pix, raw8);
++}
++
+ static int cam_querycap(struct file *file, void *fh,
+ 			struct v4l2_capability *cap)
+ {
+@@ -869,12 +911,41 @@
+ 	return 0;
+ }
+ 
++/*
++ * The frame of a request: the third to fifth mode for their own size, the larger one
++ * for anything else beyond the first.
++ */
++static void cam_mode_size(const struct cam_chan *ch, const struct v4l2_pix_format *pix,
++			  u32 *width, u32 *height)
++{
++	const struct cam_chan_cfg *cfg = ch->cfg;
++
++	if (cfg->width3 && pix->width == cfg->width3 && pix->height == cfg->height3) {
++		*width = cfg->width3;
++		*height = cfg->height3;
++	} else if (cfg->width4 && pix->width == cfg->width4 && pix->height == cfg->height4) {
++		*width = cfg->width4;
++		*height = cfg->height4;
++	} else if (cfg->width5 && pix->width == cfg->width5 && pix->height == cfg->height5) {
++		*width = cfg->width5;
++		*height = cfg->height5;
++	} else if (cfg->width2 && (pix->width > cfg->width || pix->height > cfg->height)) {
++		*width = cfg->width2;
++		*height = cfg->height2;
++	} else {
++		*width = cfg->width;
++		*height = cfg->height;
++	}
++}
++
+ static int cam_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ {
+ 	struct cam_chan *ch = video_drvdata(file);
++	u32 width, height;
+ 
+-	cam_fill_pix(ch, &f->fmt.pix,
+-		     !raw10 || f->fmt.pix.pixelformat == ch->cfg->pixfmt8);
++	cam_mode_size(ch, &f->fmt.pix, &width, &height);
++	cam_fill_pix_size(ch->cfg, width, height, &f->fmt.pix,
++			  !raw10 || f->fmt.pix.pixelformat == ch->cfg->pixfmt8);
+ 	return 0;
+ }
+ 
+@@ -885,6 +956,7 @@
+ 	if (vb2_is_busy(&ch->queue))
+ 		return -EBUSY;
+ 	ch->raw8 = !raw10 || f->fmt.pix.pixelformat == ch->cfg->pixfmt8;
++	cam_mode_size(ch, &f->fmt.pix, &ch->width, &ch->height);
+ 	cam_fill_pix(ch, &f->fmt.pix, ch->raw8);
+ 	return 0;
+ }
+@@ -893,13 +965,22 @@
+ 			       struct v4l2_frmsizeenum *fsize)
+ {
+ 	struct cam_chan *ch = video_drvdata(file);
++	const struct cam_chan_cfg *cfg = ch->cfg;
++	const u32 sizes[5][2] = {
++		{ cfg->width, cfg->height },
++		{ cfg->width2, cfg->height2 },
++		{ cfg->width3, cfg->height3 },
++		{ cfg->width4, cfg->height4 },
++		{ cfg->width5, cfg->height5 },
++	};
+ 
+-	if (fsize->index || (fsize->pixel_format != ch->cfg->pixfmt &&
+-			     fsize->pixel_format != ch->cfg->pixfmt8))
++	if (fsize->index > 4 || !sizes[fsize->index][0] ||
++	    (fsize->pixel_format != cfg->pixfmt &&
++	     fsize->pixel_format != cfg->pixfmt8))
+ 		return -EINVAL;
+ 	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+-	fsize->discrete.width = ch->cfg->width;
+-	fsize->discrete.height = ch->cfg->height;
++	fsize->discrete.width = sizes[fsize->index][0];
++	fsize->discrete.height = sizes[fsize->index][1];
+ 	return 0;
+ }
+ 
+@@ -944,8 +1025,8 @@
+ 	ret = v4l2_subdev_call_state_active(ch->sensor, pad, get_fmt, &fmt);
+ 	if (ret)
+ 		return ret;
+-	if (fmt.format.code != cfg->code || fmt.format.width != cfg->width ||
+-	    fmt.format.height != cfg->height)
++	if (fmt.format.code != cfg->code || fmt.format.width != ch->width ||
++	    fmt.format.height != ch->height)
+ 		return -EPIPE;
+ 	return 0;
+ }
+@@ -1195,6 +1276,8 @@
+ 
+ 	ch->cam = c;
+ 	ch->cfg = &cam_chan_cfgs[n];
++	ch->width = ch->cfg->width;
++	ch->height = ch->cfg->height;
+ 	ch->raw8 = !raw10;
+ 	ch->sv = n < num_engines ? engines[n] :
+ 		 !c->iommu ? 0 : ch->cfg->own_engine ? 3 : 2;

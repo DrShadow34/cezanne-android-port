@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 15:30:00 +0100
+Subject: [PATCH] fod: the panel's fingerprint brightness with the dim layer's frames
+
+An optical fingerprint sensor under an OLED panel needs the panel at a high
+brightness for the capture; SystemUI dims the screen around the spot with a
+layer for that time (config_udfpsFrameworkDimming). The panel has to switch
+in the frame that brings the layer and back in the one that takes it away,
+or the whole screen blinks.
+
+LineageOS's SurfaceFlinger lets a device library mark that layer in its z
+order (getUdfpsDimZOrder()). With HwcLayer::kFodDimZFlag in a layer's z
+order the display writes 2 to ro.vendor.hwc.drm.fod_hbm_path + "_sync"
+right before the commit of the first frame with the layer, and the mode
+the panel had before that of the first frame without: the kernel sends the
+mode to the panel with the next commit's frame. Display off or doze ends
+it at once (the file itself).
+---
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 0172305..25a57c2 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -619,6 +619,31 @@ void HwcDisplay::SetPanelDoze(int level) {
+   panel_doze_ = level;
+ }
+ 
++void HwcDisplay::UpdateFodHbm(bool dim, bool with_frame) {
++  if (dim == fod_hbm_ || handle_ != kPrimaryDisplay) {
++    return;
++  }
++  const std::string path = Properties::FodHbmPath();
++  if (path.empty()) {
++    return;
++  }
++  if (dim) {
++    const android::base::unique_fd old(open(path.c_str(), O_RDONLY | O_CLOEXEC));
++    if (!old.ok() || read(old.get(), &fod_hbm_old_, 1) != 1 ||
++        fod_hbm_old_ == '2') {
++      fod_hbm_old_ = '0';
++    }
++  }
++  const std::string file = with_frame ? path + "_sync" : path;
++  const char mode = dim ? '2' : fod_hbm_old_;
++  const android::base::unique_fd fd(open(file.c_str(), O_WRONLY | O_CLOEXEC));
++  if (!fd.ok() || write(fd.get(), &mode, 1) != 1) {
++    ALOGE("FOD HBM %c: writing %s failed: %s", mode, file.c_str(),
++          strerror(errno));
++  }
++  fod_hbm_ = dim;
++}
++
+ bool HwcDisplay::IsSuspendSupported() const {
+   if (IsInHeadlessMode()) {
+     return false;
+@@ -628,6 +653,10 @@ bool HwcDisplay::IsSuspendSupported() const {
+ }
+ 
+ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
++  // no frames from here: the panel out of its fingerprint brightness now
++  if (mode != PowerMode::kOn) {
++    UpdateFodHbm(false, false);
++  }
+   // Check support before headless because VTS expects headless mode to not
+   // support these.
+   if (mode == PowerMode::kDoze && !IsDozeSupported()) {
+@@ -1282,6 +1311,13 @@ bool HwcDisplay::CommitStagedComposition(SharedFd &out_present_fence) {
+     return false;
+   }
+ 
++  // the panel's fingerprint brightness with the frames that dim around the spot
++  UpdateFodHbm(std::any_of(layers_.begin(), layers_.end(),
++                           [](const auto &pair) {
++                             return pair.second.IsFodDim();
++                           }),
++               true);
++
+   auto result = ExecuteAtomicCommit(*a_args);
+   if (!result) {
+     ALOGE("Failed to commit the frame composition.");
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index 9a34e3a..222fe51 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -304,6 +304,13 @@ class HwcDisplay : public ICompositorDisplay {
+   auto HasPanelDoze() const -> bool;
+   void SetPanelDoze(int level);
+   int panel_doze_ = -1;          // level written last, -1 unknown (startup)
++
++  // The panel's fingerprint brightness (Properties::FodHbmPath) for the
++  // frames that have SystemUI's dim layer: the switch goes out with the
++  // frame (|with_frame|: through "<path>_sync" right before its commit).
++  void UpdateFodHbm(bool dim, bool with_frame);
++  bool fod_hbm_ = false;
++  char fod_hbm_old_ = '0';  // the mode to go back to
+   float doze_brightness_ = 0.0F;  // display brightness, picks the level
+ 
+   // Create AtomicCommitArgs to commit at the next vsync. Returns nullopt if
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index ed4a076..6ac0b61 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -66,7 +66,9 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+     layer_data_.pi.transform = layer_properties.transform.value();
+   }
+   if (layer_properties.z_order) {
+-    z_order_ = layer_properties.z_order.value();
++    // SurfaceFlinger's UDFPS extension marks the fingerprint dim layer
++    fod_dim_ = (layer_properties.z_order.value() & kFodDimZFlag) != 0;
++    z_order_ = layer_properties.z_order.value() & ~kFodDimZFlag;
+   }
+   if (layer_properties.damage) {
+     layer_data_.pi.damage = layer_properties.damage.value();
+diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
+index 4f17b1c..0a5fb0c 100644
+--- a/hwc/HwcLayer.h
++++ b/hwc/HwcLayer.h
+@@ -93,6 +93,13 @@ class HwcLayer {
+     return z_order_;
+   }
+ 
++  // The z order flag of SystemUI's dim layer around the fingerprint spot
++  // (getUdfpsDimZOrder() of the device's SurfaceFlinger UDFPS library)
++  static constexpr uint32_t kFodDimZFlag = 0x40000000U;
++  bool IsFodDim() const {
++    return fod_dim_;
++  }
++
+   const LayerData &GetLayerData() const {
+     return layer_data_;
+   }
+@@ -120,6 +127,7 @@ class HwcLayer {
+   CompositionType validated_type_ = CompositionType::kInvalid;
+ 
+   uint32_t z_order_ = 0;
++  bool fod_dim_ = false;
+   LayerData layer_data_;
+ 
+   /* The following buffer data can have 2 sources:
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index c184049..78f99db 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -182,6 +182,15 @@ auto Properties::DozePath() -> std::string {
+   return {path};
+ }
+ 
++// sysfs file of the panel's high brightness mode on the primary display (2:
++// the fingerprint spot's), with "<path>_sync" next to it: the mode that goes
++// to the panel with the next frame
++auto Properties::FodHbmPath() -> std::string {
++  char path[PROPERTY_VALUE_MAX];
++  property_get("ro.vendor.hwc.drm.fod_hbm_path", path, "");
++  return {path};
++}
++
+ // display brightness (0..1) from which the panel dozes at its bright level
+ auto Properties::DozeBrightAbove() -> float {
+   char value[PROPERTY_VALUE_MAX];
+diff --git a/utils/properties.h b/utils/properties.h
+index 035c370..25b0e8b 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -40,6 +40,7 @@ class Properties {
+   static auto DropDrmMasterAfterInit() -> bool;
+   static auto BacklightIsLinear() -> bool;
+   static auto DozePath() -> std::string;
++  static auto FodHbmPath() -> std::string;
+   static auto DozeBrightAbove() -> float;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;

@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 19:00:00 +0100
+Subject: [PATCH] PRO bar: colour style, tone / noise / sharpening switches, a watermark
+
+Buttons in the options bar, kept in a preferences file of their own:
+- the colour style (natural, vivid, classic, monochrome) and switches for
+  the camera's local tone mapping, noise reduction and sharpening, sent as
+  the HAL's requests org.cezanne.isp.style / tone / denoise / sharpen on
+  top of the session's options (shown where the camera lists them);
+- "Mark": a watermark in the saved JPEG's lower left corner (the phone's
+  name; date, aperture, exposure time and ISO from its EXIF data), drawn
+  after the picture is saved, the EXIF attributes put back.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index efbf6c8..e7d8861 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -138,6 +138,7 @@ import org.lineageos.aperture.ui.views.LevelerView
+ import org.lineageos.aperture.ui.views.PreviewBlurView
+ import org.lineageos.aperture.ui.views.VerticalSlider
+ import org.lineageos.aperture.utils.ExifUtils
++import org.lineageos.aperture.utils.Watermark
+ import org.lineageos.aperture.utils.GoogleLensUtils
+ import org.lineageos.aperture.utils.PermissionsManager
+ import org.lineageos.aperture.utils.ShortcutsUtils
+@@ -200,6 +201,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+     /** The camera HAL's raw burst control, where the camera has it. */
+     private val burstModeKey = CaptureRequest.Key("org.cezanne.burst.mode", Int::class.javaObjectType)
+     private var burstSupported = false
++
++    /**
++     * The look: the camera HAL's requests for the colour style and the image processor's
++     * local tone mapping, noise reduction and sharpening, and the watermark; buttons of the
++     * PRO bar, kept in a preferences file of their own.
++     */
++    private val lookNames = listOf("style", "tone", "denoise", "sharpen")
++    private val lookKeys = lookNames.map {
++        CaptureRequest.Key("org.cezanne.isp.$it", Int::class.javaObjectType)
++    }
++    private var lookSupported = false
++    private val lookPrefs by lazy { getSharedPreferences(Watermark.PREFS, MODE_PRIVATE) }
++    private val styleButton by lazy { findViewById<Button>(R.id.styleButton) }
++    private val toneButton by lazy { findViewById<Button>(R.id.toneButton) }
++    private val denoiseButton by lazy { findViewById<Button>(R.id.denoiseButton) }
++    private val sharpenButton by lazy { findViewById<Button>(R.id.sharpenButton) }
++    private val watermarkButton by lazy { findViewById<Button>(R.id.watermarkButton) }
+     private val videoQualityButton by lazy { findViewById<Button>(R.id.videoQualityButton) }
+     private val videoRecordingStateButton by lazy { findViewById<ImageButton>(R.id.videoRecordingStateButton) }
+     private val videoDynamicRangeButton by lazy { findViewById<Button>(R.id.videoDynamicRangeButton) }
+@@ -490,6 +508,17 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         nightButton.setOnClickListener { viewModel.toggleExtensionMode(ExtensionMode.NIGHT) }
+         hiResButton.setOnClickListener { viewModel.toggleHighResolution() }
+         rawButton.setOnClickListener { viewModel.toggleRawImageCapture() }
++        styleButton.setOnClickListener { setLook("style", (look("style") + 1) % 4) }
++        toneButton.setOnClickListener { setLook("tone", 1 - look("tone")) }
++        denoiseButton.setOnClickListener { setLook("denoise", 1 - look("denoise")) }
++        sharpenButton.setOnClickListener { setLook("sharpen", 1 - look("sharpen")) }
++        watermarkButton.setOnClickListener {
++            lookPrefs.edit().putBoolean(
++                Watermark.KEY_WATERMARK, !lookPrefs.getBoolean(Watermark.KEY_WATERMARK, false)
++            ).apply()
++            updateLookButtons()
++        }
++        updateLookButtons()
+         manualFocusButton.setOnClickListener {
+             if (manualFocus) {
+                 manualFocusSticky = false
+@@ -1870,7 +1899,17 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+             }.getOrDefault(false)
+             val video = cameraConfiguration is CameraConfiguration.Video
+             trueFrameRateButton.isVisible = video && burstSupported
++            lookSupported = runCatching {
++                getSystemService(CameraManager::class.java)
++                    .getCameraCharacteristics(cameraConfiguration.camera.cameraId)
++                    .availableCaptureRequestKeys.any { key -> key.name == lookKeys[0].name }
++            }.getOrDefault(false)
++            updateLookButtons()
+             camera2CameraControl.setCaptureRequestOptions(options)
++            // ... and the look on top of them
++            if (lookSupported) {
++                applyManualFocus()
++            }
+             // A burst left without its video: made now
+             if (burstSupported && video) {
+                 viewModel.resumeBurst()
+@@ -1946,6 +1985,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         setShutterSpeed(shutterSpeedsNs[index])
+     }
+ 
++    /** A look setting: the style 0..3 (natural), the others 0 / 1 (on). */
++    private fun look(name: String) = lookPrefs.getInt(name, if (name == "style") 0 else 1)
++
++    private fun setLook(name: String, value: Int) {
++        lookPrefs.edit().putInt(name, value).apply()
++        updateLookButtons()
++        applyManualFocus()
++    }
++
++    private fun updateLookButtons() {
++        val style = look("style").coerceIn(0, 3)
++        styleButton.text = arrayOf("Natural", "Vivid", "Classic", "Mono")[style]
++        styleButton.alpha = if (style != 0) 1f else 0.5f
++        toneButton.alpha = if (look("tone") != 0) 1f else 0.5f
++        denoiseButton.alpha = if (look("denoise") != 0) 1f else 0.5f
++        sharpenButton.alpha = if (look("sharpen") != 0) 1f else 0.5f
++        watermarkButton.alpha =
++            if (lookPrefs.getBoolean(Watermark.KEY_WATERMARK, false)) 1f else 0.5f
++        for (button in listOf(styleButton, toneButton, denoiseButton, sharpenButton)) {
++            button.isVisible = lookSupported
++        }
++        watermarkButton.isVisible = true
++    }
++
+     /**
+      * The manual controls on top of the session's own options: focus and shutter speed.
+      */
+@@ -1953,6 +2016,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
+         val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: return
+         val base = baseCaptureRequestOptions ?: return
+         val builder = CaptureRequestOptions.Builder.from(base)
++        if (lookSupported) {
++            lookNames.forEachIndexed { i, name ->
++                builder.setCaptureRequestOption(lookKeys[i], look(name))
++            }
++        }
+         if (burstSupported && viewModel.burstMode.value != CameraViewModel.BURST_NONE) {
+             builder.setCaptureRequestOption(burstModeKey, viewModel.burstMode.value)
+         }
+diff --git a/app/src/main/java/org/lineageos/aperture/utils/Watermark.kt b/app/src/main/java/org/lineageos/aperture/utils/Watermark.kt
+new file mode 100644
+index 0000000..fc13928
+--- /dev/null
++++ b/app/src/main/java/org/lineageos/aperture/utils/Watermark.kt
+@@ -0,0 +1,119 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package org.lineageos.aperture.utils
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.Typeface
++import android.net.Uri
++import android.os.Build
++import android.util.Log
++import androidx.exifinterface.media.ExifInterface
++
++/**
++ * A watermark in the lower left corner of a saved JPEG: the phone's name, and under it the
++ * date and the exposure from the picture's EXIF data. The picture is decoded, drawn on and
++ * written again (quality 96); the EXIF attributes are put back.
++ * Also the home of the "look" preferences the PRO buttons keep (style, local tone, noise
++ * reduction, sharpening: sent to the camera as requests; watermark: used here).
++ */
++object Watermark {
++    private const val LOG_TAG = "Aperture"
++    const val PREFS = "cezanne_look"
++    const val KEY_WATERMARK = "watermark"
++
++    private val TAGS = arrayOf(
++        ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL,
++        ExifInterface.TAG_DATETIME_DIGITIZED, ExifInterface.TAG_OFFSET_TIME,
++        ExifInterface.TAG_OFFSET_TIME_ORIGINAL, ExifInterface.TAG_SUBSEC_TIME,
++        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_MAKE,
++        ExifInterface.TAG_MODEL, ExifInterface.TAG_SOFTWARE, ExifInterface.TAG_ORIENTATION,
++        ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_APERTURE_VALUE,
++        ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_SHUTTER_SPEED_VALUE,
++        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
++        ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
++        ExifInterface.TAG_FLASH, ExifInterface.TAG_WHITE_BALANCE,
++        ExifInterface.TAG_GPS_LATITUDE, ExifInterface.TAG_GPS_LATITUDE_REF,
++        ExifInterface.TAG_GPS_LONGITUDE, ExifInterface.TAG_GPS_LONGITUDE_REF,
++        ExifInterface.TAG_GPS_ALTITUDE, ExifInterface.TAG_GPS_ALTITUDE_REF,
++        ExifInterface.TAG_GPS_TIMESTAMP, ExifInterface.TAG_GPS_DATESTAMP,
++        ExifInterface.TAG_GPS_PROCESSING_METHOD,
++    )
++
++    fun enabled(context: Context) =
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WATERMARK, false)
++
++    fun stamp(context: Context, uri: Uri): Boolean = runCatching {
++        val resolver = context.contentResolver
++        val exif = resolver.openInputStream(uri)!!.use { ExifInterface(it) }
++        val saved = TAGS.associateWith { exif.getAttribute(it) }
++        val degrees = exif.rotationDegrees
++        val bitmap = resolver.openInputStream(uri)!!.use {
++            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inMutable = true })
++        } ?: return false
++
++        // Draw in the picture as it is shown: the stored one turned by the EXIF orientation
++        val w = bitmap.width.toFloat()
++        val h = bitmap.height.toFloat()
++        val canvas = Canvas(bitmap)
++        val (shownW, shownH) = when (degrees) {
++            90 -> { canvas.translate(0f, h); canvas.rotate(-90f); h to w }
++            180 -> { canvas.translate(w, h); canvas.rotate(180f); w to h }
++            270 -> { canvas.translate(w, 0f); canvas.rotate(90f); h to w }
++            else -> w to h
++        }
++        val base = minOf(shownW, shownH)
++        val margin = base * 0.035f
++        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.WHITE
++            setShadowLayer(base * 0.004f, 0f, base * 0.0015f, 0x90000000.toInt())
++        }
++
++        val details = listOfNotNull(
++            saved[ExifInterface.TAG_DATETIME_ORIGINAL]?.let {
++                // "2026:11:19 18:47:02" -> "2026-11-19 18:47"
++                it.take(16).replaceFirst(":", "-").replaceFirst(":", "-")
++            },
++            exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, 0.0).takeIf { it > 0 }
++                ?.let { "f/%.1f".format(it) },
++            exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0).takeIf { it > 0 }
++                ?.let { if (it < 0.5) "1/%d s".format(Math.round(1 / it)) else "%.1f s".format(it) },
++            saved[ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY]?.let { "ISO $it" },
++        ).joinToString("  ")
++
++        paint.textSize = base * 0.022f
++        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
++        val detailsHeight = if (details.isEmpty()) 0f else paint.textSize * 1.35f
++        if (details.isNotEmpty()) {
++            canvas.drawText(details, margin, shownH - margin, paint)
++        }
++        paint.textSize = base * 0.034f
++        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
++        paint.letterSpacing = 0.08f
++        canvas.drawText(
++            Build.MODEL.uppercase(), margin, shownH - margin - detailsHeight, paint
++        )
++
++        resolver.openOutputStream(uri, "wt")!!.use {
++            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, it)
++        }
++        bitmap.recycle()
++        resolver.openFileDescriptor(uri, "rw")!!.use { fd ->
++            ExifInterface(fd.fileDescriptor).apply {
++                saved.forEach { (tag, value) -> value?.let { setAttribute(tag, it) } }
++                saveAttributes()
++            }
++        }
++        true
++    }.getOrElse {
++        Log.e(LOG_TAG, "Watermark failed", it)
++        false
++    }
++}
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+index 8effadd..5facfe0 100644
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import org.lineageos.aperture.ext.applicationContext
+ import org.lineageos.aperture.utils.SlowMotion
++import org.lineageos.aperture.utils.Watermark
+ import org.lineageos.aperture.ext.broadcastReceiverFlow
+ import org.lineageos.aperture.ext.flashMode
+ import org.lineageos.aperture.ext.locationFlow
+@@ -1102,6 +1103,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+                     }
+                 }
+ 
++                // The watermark, where the PRO bar's toggle is on: JPEGs only
++                output.savedUri?.takeIf {
++                    output.imageFormat == ImageFormat.JPEG && Watermark.enabled(applicationContext)
++                }?.let { uri ->
++                    viewModelScope.launch(Dispatchers.IO) {
++                        Watermark.stamp(applicationContext, uri)
++                    }
++                }
++
+                 if (imageCount.decrementAndGet() == 0) {
+                     cameraState.value = CameraState.IDLE
+                 }
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+index 151f201..7101ce9 100644
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -256,6 +256,46 @@
+                 android:drawableTop="@drawable/ic_video_frame_rate"
+                 android:text="@string/video_framerate_auto" />
+ 
++            <Button
++                android:id="@+id/styleButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_image"
++                android:text="Natural"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
++                android:id="@+id/toneButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_hdr_on"
++                android:text="Tone"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
++                android:id="@+id/denoiseButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_blur_on"
++                android:text="NR"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
++                android:id="@+id/sharpenButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_grid_3x3"
++                android:text="Sharp"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
++                android:id="@+id/watermarkButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_text_snippet"
++                android:text="Mark"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
+             <Button
+                 android:id="@+id/trueFrameRateButton"
+                 style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"

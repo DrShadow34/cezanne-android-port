@@ -1,0 +1,80 @@
+diff --git a/src/libcamera/base/thread.cpp b/src/libcamera/base/thread.cpp
+index bcb25ba..493149e 100644
+--- a/src/libcamera/base/thread.cpp
++++ b/src/libcamera/base/thread.cpp
+@@ -462,7 +462,13 @@ void Thread::setThreadAffinityInternal()
+ 		return;
+ 
+ 	const cpu_set_t &cpuset = data_->cpuset_.value();
++#ifdef __ANDROID__
++	/* bionic has no pthread_setaffinity_np() */
++	sched_setaffinity(pthread_gettid_np(thread_.native_handle()),
++			  sizeof(cpuset), &cpuset);
++#else
+ 	pthread_setaffinity_np(thread_.native_handle(), sizeof(cpuset), &cpuset);
++#endif
+ }
+ 
+ /**
+diff --git a/src/libcamera/dma_buf_allocator.cpp b/src/libcamera/dma_buf_allocator.cpp
+index d8c62dd..731ad72 100644
+--- a/src/libcamera/dma_buf_allocator.cpp
++++ b/src/libcamera/dma_buf_allocator.cpp
+@@ -100,7 +100,13 @@ DmaBufAllocator::DmaBufAllocator(DmaBufAllocatorFlags type)
+ 		if (!(type & info.type))
+ 			continue;
+ 
+-		int ret = ::open(info.deviceNodeName, O_RDWR | O_CLOEXEC, 0);
++		/*
++		 * dma-heaps allocate through a read-only file as well (Android
++		 * gives its heaps mode 0444); udmabuf needs write access.
++		 */
++		int flags = info.type == DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf
++			  ? O_RDWR : O_RDONLY;
++		int ret = ::open(info.deviceNodeName, flags | O_CLOEXEC, 0);
+ 		if (ret < 0) {
+ 			ret = errno;
+ 			LOG(DmaBufAllocator, Debug)
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index ff10a60..3757171 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -315,9 +315,19 @@ EGLDisplay eGL::probeDisplay()
+ 		return EGL_NO_DISPLAY;
+ 	}
+ 
++#ifdef __ANDROID__
++	/*
++	 * Android's EGL loader only takes EGL_PLATFORM_ANDROID_KHR; its
++	 * default display renders without a surface all the same
++	 * (EGL_KHR_surfaceless_context) and passes dma-buf imports through to
++	 * the driver.
++	 */
++	display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++#else
+ 	display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+ 					EGL_DEFAULT_DISPLAY,
+ 					nullptr);
++#endif
+ 
+ 	if (display == EGL_NO_DISPLAY) {
+ 		LOG(eGL, Info) << "Unable to get EGL display";
+diff --git a/src/libcamera/ipa_manager.cpp b/src/libcamera/ipa_manager.cpp
+index 41918e4..02e17ce 100644
+--- a/src/libcamera/ipa_manager.cpp
++++ b/src/libcamera/ipa_manager.cpp
+@@ -289,7 +289,13 @@ IPAModule *IPAManager::module(PipelineHandler *pipe, uint32_t minVersion,
+ 
+ bool IPAManager::isSignatureValid([[maybe_unused]] IPAModule *ipa) const
+ {
+-#if HAVE_IPA_PUBKEY
++#ifdef __ANDROID__
++	/*
++	 * The IPA modules come from the verified, read-only vendor partition
++	 * like libcamera itself: run them in process.
++	 */
++	return true;
++#elif HAVE_IPA_PUBKEY
+ 	if (forceIsolation_) {
+ 		LOG(IPAManager, Debug)
+ 			<< "Isolation of IPA module " << ipa->path()

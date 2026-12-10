@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Display > refresh rate: Lineage's list of the panel's rates (121.72 /
+         60.86 Hz, as MIUI's 120 / 60 Hz choice). AOSP's smooth display switch
+         stays off: its 60.00 would rule out the 60.86 Hz mode. -->
+    <bool name="config_show_peak_refresh_rate_switch">true</bool>
+
+    <!-- Face unlock: the face HAL opens the (pop-up) front camera itself and
+         draws the enrolment preview into Settings' surface; a square stream
+         of the camera HAL. -->
+    <bool name="config_face_enroll_hal_owns_camera">true</bool>
+    <integer name="face_preview_width">1080</integer>
+    <integer name="face_preview_height">1080</integer>
+</resources>

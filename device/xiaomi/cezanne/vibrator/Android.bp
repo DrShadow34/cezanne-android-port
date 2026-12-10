@@ -1,0 +1,22 @@
+// AIDL vibrator HAL on the AW8697 force-feedback input device
+cc_binary {
+    name: "android.hardware.vibrator-service.cezanne",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.vibrator-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.vibrator-service.cezanne.xml"],
+    srcs: [
+        "Vibrator.cpp",
+        "service.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "android.hardware.vibrator-V4-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wthread-safety",
+    ],
+}

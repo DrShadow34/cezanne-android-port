@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:30:00 +0100
+Subject: [PATCH] Doze: the always-on display asleep after a while untouched
+
+Settings.Secure doze_always_on_timeout (ms, 0 or unset: never): after it
+in DOZE_AOD the display goes off (DOZE, triggers armed). A tap, or the
+phone moved (the sensors HAL's org.cezanne.sensor.motion, armed only
+while asleep; not while the proximity sensor is covered), then shows the
+always-on display again instead of waking the device; a lift still wakes
+it to the lock screen, and a notification's pulse ends in DOZE_AOD as
+before. Every DOZE_AOD starts the time again.
+---
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java b/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java
+--- a/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java
+@@ -23,12 +23,19 @@
+ import static com.android.systemui.doze.DozeMachine.State.UNINITIALIZED;
+ 
+ import android.annotation.Nullable;
++import android.app.AlarmManager;
+ import android.content.BroadcastReceiver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
++import android.hardware.Sensor;
++import android.hardware.TriggerEvent;
++import android.hardware.TriggerEventListener;
+ import android.hardware.display.AmbientDisplayConfiguration;
++import android.os.Handler;
++import android.os.Looper;
+ import android.os.SystemClock;
++import android.provider.Settings;
+ import android.text.format.Formatter;
+ import android.util.IndentingPrintWriter;
+ import android.util.Log;
+@@ -52,6 +59,7 @@
+ import com.android.systemui.statusbar.policy.DevicePostureController;
+ import com.android.systemui.statusbar.policy.KeyguardStateController;
+ import com.android.systemui.user.domain.interactor.SelectedUserInteractor;
++import com.android.systemui.util.AlarmTimeout;
+ import com.android.systemui.util.Assert;
+ import com.android.systemui.util.sensors.ActivityDetectionProximitySensor;
+ import com.android.systemui.util.sensors.AsyncSensorManager;
+@@ -239,6 +247,110 @@
+         mMachine = dozeMachine;
+     }
+ 
++    /*
++     * The always-on display asleep: after Settings.Secure doze_always_on_timeout ms
++     * (0: never) in DOZE_AOD the display goes off (DOZE: the triggers stay armed);
++     * a tap or the phone moved then brings it back instead of waking the device,
++     * and so does a notification (its pulse ends in DOZE_AOD). A lift is the
++     * pick-up gesture's: it wakes the device to the lock screen as before. Each
++     * DOZE_AOD starts the time again.
++     */
++    private static final String AOD_TIMEOUT = "doze_always_on_timeout";
++    private AlarmTimeout mAodTimeout;
++    private boolean mAodAsleep;
++
++    /*
++     * Moved: the sensors HAL's org.cezanne.sensor.motion (one shot, wake-up: the
++     * hub's wake gesture, glance, orientation, motion and flat detectors), armed
++     * while it sleeps. Covered (a pocket, face down) it stays asleep and the sensor
++     * is armed again a minute later.
++     */
++    private static final String MOTION_SENSOR_TYPE = "org.cezanne.sensor.motion";
++    private static final long MOTION_REARM_MS = 60000;
++    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
++    private Sensor mMotionSensor;
++    private boolean mMotionLookedUp;
++    private boolean mMotionArmed;
++    private State mMotionState;     // the machine's, from transitionTo
++    private AlarmTimeout mMotionRearm;
++    private final TriggerEventListener mMotionListener = new TriggerEventListener() {
++        @Override
++        public void onTrigger(TriggerEvent event) {
++            mMainHandler.post(mWakeLock.wrap(DozeTriggers.this::onMotion));
++        }
++    };
++
++    private void armMotion() {
++        if (!mMotionLookedUp) {
++            mMotionLookedUp = true;
++            for (Sensor s : mSensorManager.getSensorList(Sensor.TYPE_ALL)) {
++                if (MOTION_SENSOR_TYPE.equals(s.getStringType())) mMotionSensor = s;
++            }
++            mMotionRearm = new AlarmTimeout(mContext.getSystemService(AlarmManager.class),
++                    this::armMotion, "doze_aod_motion", mMainHandler);
++        }
++        if (mMotionSensor == null || mMotionArmed || !mAodAsleep
++                || mMotionState != State.DOZE) {
++            return;
++        }
++        mMotionArmed = mSensorManager.requestTriggerSensor(mMotionListener, mMotionSensor);
++    }
++
++    private void disarmMotion() {
++        if (mMotionRearm != null) mMotionRearm.cancel();
++        if (!mMotionArmed) return;
++        mMotionArmed = false;
++        mSensorManager.cancelTriggerSensor(mMotionListener, mMotionSensor);
++    }
++
++    private void onMotion() {
++        mMotionArmed = false;
++        if (!mAodAsleep || mMachine.isExecutingTransition()
++                || mMachine.getState() != State.DOZE) {
++            return;
++        }
++        proximityCheckThenCall((isNear) -> {
++            if (isNear != null && isNear) {
++                Log.i(TAG, "moved, covered: asleep");
++                mMotionRearm.schedule(MOTION_REARM_MS, AlarmTimeout.MODE_IGNORE_IF_SCHEDULED);
++            } else {
++                wakeAod("moved");
++            }
++        }, false, DozeLog.PULSE_REASON_SENSOR_SIGMOTION);
++    }
++
++    private void updateAodTimeout(State state) {
++        if (mAodTimeout == null) {
++            mAodTimeout = new AlarmTimeout(mContext.getSystemService(AlarmManager.class),
++                    this::onAodTimeout, "doze_aod_timeout", new Handler(Looper.getMainLooper()));
++        }
++        int ms = state != State.DOZE_AOD ? 0 : Settings.Secure.getIntForUser(
++                mContext.getContentResolver(), AOD_TIMEOUT, 0, mUserTracker.getUserId());
++        if (ms > 0) {
++            mAodTimeout.schedule(ms, AlarmTimeout.MODE_RESCHEDULE_IF_SCHEDULED);
++        } else {
++            mAodTimeout.cancel();
++        }
++    }
++
++    private void onAodTimeout() {
++        if (mMachine.getState() != State.DOZE_AOD) return;
++        Log.i(TAG, "always-on display untouched: asleep");
++        mAodAsleep = true;
++        mMachine.requestState(State.DOZE);
++    }
++
++    /** a tap or the phone moved with the always-on display asleep: back to it */
++    private boolean wakeAod(String why) {
++        if (!mAodAsleep || mMachine.isExecutingTransition()
++                || mMachine.getState() != State.DOZE) {
++            return false;
++        }
++        Log.i(TAG, "always-on display back: " + why);
++        mMachine.requestState(State.DOZE_AOD);
++        return true;
++    }
++
+     @Override
+     public void destroy() {
+         mDozeSensors.destroy();
+@@ -337,6 +449,9 @@
+                     mDozeLog.traceSensorEventDropped(pulseReason, "prox reporting near");
+                     return;
+                 }
++                if ((isDoubleTap || isTap) && wakeAod(DozeLog.reasonToString(pulseReason))) {
++                    return;
++                }
+                 if (isDoubleTap || isTap) {
+                     mDozeHost.onSlpiTap(screenX, screenY);
+                     gentleWakeUp(pulseReason);
+@@ -468,6 +583,17 @@
+             // DOZE_SUSPEND_TRIGGERS state.
+             registerCallbacks();
+         }
++        updateAodTimeout(newState);
++        if (newState == State.DOZE_AOD || newState == FINISH
++                || newState == State.INITIALIZED) {
++            mAodAsleep = false;
++        }
++        mMotionState = newState;
++        if (newState == State.DOZE && mAodAsleep) {
++            armMotion();
++        } else {
++            disarmMotion();
++        }
+         switch (newState) {
+             case INITIALIZED:
+                 mAodInterruptRunnable = null;

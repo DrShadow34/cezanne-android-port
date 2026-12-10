@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 06:00:00 +0100
+Subject: [PATCH] policy_capabilities: memfd_class
+
+The mainline kernel here has no ashmem: libcutils' shared memory regions
+are memfds (sys.use_memfd). Without the capability they are tmpfs files
+typed <creator>_tmpfs, for which the policy has no cross-domain rules
+(with enforcing on, apps could not use the camera's buffers:
+untrusted_app -> cameraserver_tmpfs:file denied). With it they are
+memfd_file objects typed by the creating domain, which the policy's
+memfd_file rules (binder peers, HAL clients) are about.
+---
+diff -urp a/private/policy_capabilities b/private/policy_capabilities
+--- a/private/policy_capabilities	2026-11-17 05:43:32.414873783 +0100
++++ b/private/policy_capabilities	2026-11-17 05:43:32.415560227 +0100
+@@ -24,3 +24,9 @@ policycap functionfs_seclabel;
+ 
+ # Enable extended permissions for netlink sockets.
+ policycap netlink_xperm;
++
++# memfd files in a class of their own (memfd_file, typed by the creating
++# domain) instead of tmpfs files: on a kernel without ashmem every shared
++# buffer is a memfd, and the rules of this policy for them are written for
++# that class.
++policycap memfd_class;

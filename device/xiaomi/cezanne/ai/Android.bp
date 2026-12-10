@@ -1,0 +1,63 @@
+// The APU's neural networks as a service: vendor.cezanne.ai (stable AIDL)
+// in front of cezanne-aid, cezanne-linux-port's cezanne-upscaled on the
+// Python + numpy runtime of android17-cezanne ai/ (device/xiaomi/cezanne-ai).
+
+aidl_interface {
+    name: "vendor.cezanne.ai",
+    vendor_available: true,
+    srcs: ["aidl/vendor/cezanne/ai/*.aidl"],
+    local_include_dir: "aidl",
+    stability: "vintf",
+    backend: {
+        cpp: {
+            enabled: false,
+        },
+        java: {
+            platform_apis: true,
+        },
+        ndk: {
+            enabled: true,
+        },
+    },
+    frozen: true,
+    versions_with_info: [
+        {
+            version: "1",
+            imports: [],
+        },
+    ],
+
+}
+
+cc_binary {
+    name: "vendor.cezanne.ai-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["vendor.cezanne.ai-service.rc"],
+    vintf_fragments: ["vendor.cezanne.ai-service.xml"],
+    srcs: [
+        "Ai.cpp",
+        "service.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "vendor.cezanne.ai-V1-ndk",
+    ],
+}
+
+// a shell client for tests (not in the image: push it)
+cc_binary {
+    name: "cezanne-ai-test",
+    vendor: true,
+    srcs: ["ai-test.cpp"],
+    shared_libs: [
+        "libbinder_ndk",
+        "vendor.cezanne.ai-V1-ndk",
+    ],
+}

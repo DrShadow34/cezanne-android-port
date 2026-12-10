@@ -1,0 +1,13 @@
+# The platform's default HAL domains our HALs run in do device-specific
+# things (sysfs nodes, the sensor hub's and the modem's devices, sockets
+# between them). Those without rules of their own yet are permissive here;
+# stage 2 (hal.te) took the lights, vibrator, sensors, thermal, power,
+# health, Wi-Fi and graphics HALs off this list. Left: what could not be
+# exercised without a SIM, a finger, a call or a card.
+# Stage 3 (2026-11-21): the camera, face, codec, hostapd, IR HALs, vendor
+# init and modprobe are enforced (rules: domains.te). Still here: what waits
+# for the user's hands (a call and an SMS with the SIM in, a fingerprint, an
+# NFC tap, a GNSS fix).
+# 2026-11-21, later: no permissive domain is left (a user build takes none):
+# radio, the modem daemon, call audio, Bluetooth, fingerprint with the TEE
+# daemon, NFC and GNSS are enforced too. This file only keeps the history.

@@ -1,0 +1,32 @@
+// Video decoding built with the NDK by android17-cezanne video/build-video.sh:
+// libczvd (FFmpeg 9.0.2's decoders with the VA-API hwaccel, libva 2.24 and
+// libdrm linked in) and cezanne-linux-port's VA driver for cezanne-vdec,
+// loaded by libva from /vendor/lib64/dri. Copied next to lib64/ and
+// include/ by scripts/sync-tree.sh.
+
+cc_defaults {
+    name: "cezanne_video_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    // NDK build: DT_NEEDED is checked on the phone instead
+    check_elf_files: false,
+}
+
+cc_prebuilt_library_shared {
+    name: "libczvd",
+    defaults: ["cezanne_video_defaults"],
+    srcs: ["lib64/libczvd.so"],
+    export_include_dirs: ["include"],
+    shared_libs: ["liblog"],
+    required: ["cezanne_drv_video"],
+}
+
+cc_prebuilt_library_shared {
+    name: "cezanne_drv_video",
+    defaults: ["cezanne_video_defaults"],
+    relative_install_path: "dri",
+    srcs: ["lib64/dri/cezanne_drv_video.so"],
+}

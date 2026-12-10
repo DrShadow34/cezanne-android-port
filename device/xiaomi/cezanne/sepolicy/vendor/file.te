@@ -1,0 +1,5 @@
+type sysfs_cezanne_panel, fs_type, sysfs_type;
+# the touch controller's gesture nodes (fod_wake, fod_press, double_tap_wake)
+type sysfs_cezanne_touch, fs_type, sysfs_type;
+# cezanne-popupd's socket for the camera HAL
+type cezanne_popup_socket, file_type;

@@ -1,0 +1,122 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] Input: goodix_yellowstone - single tap in suspend
+
+sysfs single_tap_wake: the controller's single tap gesture (bit 2 of the
+enabled gestures; MIUI sets 5 with the always-on display, event type
+0x4c) in the suspend gesture mode, counted in sysfs single_tap (pollable)
+for the sensors HAL's tap sensor: a tap shows the sleeping always-on
+display again. Other gesture types are logged (rate-limited).
+
+Android-only (android17-cezanne kernel/patches).
+---
+--- a/drivers/input/touchscreen/goodix_yellowstone.c	2026-11-24 16:32:45.836252757 +0100
++++ b/drivers/input/touchscreen/goodix_yellowstone.c	2026-11-24 16:33:06.364980523 +0100
+@@ -63,6 +63,7 @@
+ #define GOODIX_YS_GESTURE_F	0x46	/* finger on the fingerprint area */
+ #define GOODIX_YS_GESTURE_U	0x55	/* and off it */
+ #define GOODIX_YS_GESTURE_DT	0xcc	/* double tap anywhere */
++#define GOODIX_YS_GESTURE_ST	0x4c	/* single tap anywhere */
+ #define GOODIX_YS_FOD_HOLD_MS	5000	/* at most, before the reset */
+ #define GOODIX_YS_WAKE_DELAY_MS	500
+ #define GOODIX_YS_BOOT_MS	300
+@@ -79,6 +80,8 @@ struct goodix_ys {
+ 	enum { GOODIX_YS_ACTIVE, GOODIX_YS_SLEEP, GOODIX_YS_GESTURE } state;
+ 	bool fod_wake;			/* sysfs: gesture mode in suspend */
+ 	bool dt_wake;			/* sysfs double_tap_wake: KEY_WAKEUP */
++	bool st_wake;			/* sysfs single_tap_wake: single_tap */
++	unsigned int st_count;		/* sysfs single_tap */
+ 	bool fod_down;			/* 'F' reported, 'U' not yet */
+ 	unsigned int fod_count, fod_x, fod_y, fod_overlap;	/* sysfs fod_press */
+ 	unsigned long fod_since;	/* jiffies of the resume with it down */
+@@ -170,11 +173,12 @@ static void goodix_ys_report(struct good
+ /*
+  * The gesture command's argument (vendor gtp_set_gesture_work()): the
+  * complement of 0xf8 | enabled gestures, bit 0 the fingerprint area, bit 1
+- * double tap.
++ * double tap, bit 2 single tap (MIUI sets 5 with the always-on display).
+  */
+ static u8 goodix_ys_gesture_arg(struct goodix_ys *ts)
+ {
+-	return ~(0xf8 | (ts->fod_wake ? BIT(0) : 0) | (ts->dt_wake ? BIT(1) : 0));
++	return ~(0xf8 | (ts->fod_wake ? BIT(0) : 0) | (ts->dt_wake ? BIT(1) : 0) |
++		 (ts->st_wake ? BIT(2) : 0));
+ }
+ 
+ static void goodix_ys_gesture(struct goodix_ys *ts)
+@@ -190,6 +194,15 @@ static void goodix_ys_gesture(struct goo
+ 		goto ack;
+ 	}
+ 	dev_dbg(&ts->client->dev, "gesture %*ph\n", 16, d);
++	if (d[4] != GOODIX_YS_GESTURE_F && d[4] != GOODIX_YS_GESTURE_U)
++		dev_info_ratelimited(&ts->client->dev, "gesture type %02x\n", d[4]);
++	if (d[4] == GOODIX_YS_GESTURE_ST && ts->st_wake) {
++		/* a count for the sensors HAL (sysfs single_tap, pollable) */
++		ts->st_count++;
++		pm_wakeup_event(&ts->client->dev, 3000);
++		sysfs_notify(&ts->client->dev.kobj, NULL, "single_tap");
++		goto ack;
++	}
+ 	if (d[4] == GOODIX_YS_GESTURE_DT && ts->dt_wake) {
+ 		/* vendor: KEY_WAKEUP, whatever the fingerprint flag says */
+ 		pm_wakeup_event(&ts->client->dev, 3000);
+@@ -295,7 +308,8 @@ static void goodix_ys_resume_work(struct
+ static int goodix_ys_suspend(struct device *dev)
+ {
+ 	struct goodix_ys *ts = dev_get_drvdata(dev);
+-	int want = ts->fod_wake || ts->dt_wake ? GOODIX_YS_GESTURE : GOODIX_YS_SLEEP;
++	int want = ts->fod_wake || ts->dt_wake || ts->st_wake ?
++		   GOODIX_YS_GESTURE : GOODIX_YS_SLEEP;
+ 	int ret = 0;
+ 
+ 	/*
+@@ -399,6 +413,41 @@ static ssize_t double_tap_wake_store(str
+ }
+ static DEVICE_ATTR_RW(double_tap_wake);
+ 
++/* 1: single taps counted in suspend (gesture mode), sysfs single_tap */
++static ssize_t single_tap_wake_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", ts->st_wake);
++}
++
++static ssize_t single_tap_wake_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t len)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++	ts->st_wake = val;
++	return len;
++}
++static DEVICE_ATTR_RW(single_tap_wake);
++
++/* single taps in suspend so far (poll for a change) */
++static ssize_t single_tap_show(struct device *dev, struct device_attribute *attr,
++			       char *buf)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", ts->st_count);
++}
++static DEVICE_ATTR_RO(single_tap);
++
+ /* presses of the fingerprint area in suspend: count, x, y, overlap of the last */
+ static ssize_t fod_press_show(struct device *dev, struct device_attribute *attr,
+ 			      char *buf)
+@@ -415,6 +464,8 @@ static struct attribute *goodix_ys_attrs
+ 	&dev_attr_fod_wake.attr,
+ 	&dev_attr_fod_press.attr,
+ 	&dev_attr_double_tap_wake.attr,
++	&dev_attr_single_tap_wake.attr,
++	&dev_attr_single_tap.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(goodix_ys);

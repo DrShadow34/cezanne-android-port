@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 02:15:00 +0100
+Subject: [PATCH] Options bar: a manual focus toggle
+
+"MF" in the options bar holds the lens and shows the focus slider until
+the button is pressed again; a tap on the viewfinder does not end it (the
+long press variant still ends with a tap).
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -165,6 +165,7 @@
+     private val hiResButton by lazy { findViewById<Button>(R.id.hiResButton) }
+     private val rawButton by lazy { findViewById<Button>(R.id.rawButton) }
+     private val shutterSpeedButton by lazy { findViewById<Button>(R.id.shutterSpeedButton) }
++    private val manualFocusButton by lazy { findViewById<Button>(R.id.manualFocusButton) }
+     private val exposureLevel by lazy { findViewById<VerticalSlider>(R.id.exposureLevel) }
+     private val focusLevel by lazy { findViewById<VerticalSlider>(R.id.focusLevel) }
+     private val flashButton by lazy { findViewById<ImageButton>(R.id.flashButton) }
+@@ -276,6 +277,9 @@
+     private var manualFocus = false
+     private var manualFocusDistance: Float? = null
+ 
++    // Switched on with the options bar's button: a tap on the viewfinder does not end it
++    private var manualFocusSticky = false
++
+     // Shutter speed: null = automatic exposure; else the exposure time, with the
+     // sensitivity left to the camera (sensitivity 0 in the request)
+     private var manualExposureNs: Long? = null
+@@ -467,6 +471,18 @@
+         nightButton.setOnClickListener { viewModel.toggleExtensionMode(ExtensionMode.NIGHT) }
+         hiResButton.setOnClickListener { viewModel.toggleHighResolution() }
+         rawButton.setOnClickListener { viewModel.toggleRawImageCapture() }
++        manualFocusButton.setOnClickListener {
++            if (manualFocus) {
++                manualFocusSticky = false
++                exitManualFocus()
++            } else {
++                manualFocusSticky = true
++                enterManualFocus()
++                if (!manualFocus) {
++                    manualFocusSticky = false
++                }
++            }
++        }
+         shutterSpeedButton.setOnClickListener { cycleShutterSpeed() }
+         shutterSpeedButton.setOnLongClickListener {
+             setShutterSpeed(null)
+@@ -497,7 +513,9 @@
+             return@setOnTouchListener gestureDetector.onTouchEvent(event)
+         }
+         viewFinder.setOnClickListener {
+-            exitManualFocus()
++            if (!manualFocusSticky) {
++                exitManualFocus()
++            }
+ 
+             // Reset exposure level to 0 EV
+             viewModel.setExposureCompensationLevel(0.5f)
+@@ -1706,8 +1724,11 @@
+                 )
+             } ?: 0f
+             manualFocus = false
++            manualFocusSticky = false
+             manualFocusDistance = null
+             focusLevel.isVisible = false
++            manualFocusButton.isVisible = minimumFocusDistance > 0f
++            manualFocusButton.alpha = 0.5f
+             manualExposureNs = null
+             updateShutterSpeedButton()
+ 
+@@ -1763,6 +1784,7 @@
+         handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
+         exposureLevel.isVisible = false
+         focusLevel.isVisible = true
++        manualFocusButton.alpha = 1f
+     }
+ 
+     private fun exitManualFocus() {
+@@ -1772,6 +1794,7 @@
+         }
+         manualFocus = false
+         manualFocusDistance = null
++        manualFocusButton.alpha = 0.5f
+         applyManualFocus()
+     }
+ 
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -206,6 +206,14 @@
+                 tools:ignore="HardcodedText" />
+ 
+             <Button
++                android:id="@+id/manualFocusButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_blur_off"
++                android:text="MF"
++                android:visibility="gone"
++                tools:ignore="HardcodedText" />
++
++            <Button
+                 android:id="@+id/shutterSpeedButton"
+                 style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                 android:drawableTop="@drawable/ic_shutter_speed"

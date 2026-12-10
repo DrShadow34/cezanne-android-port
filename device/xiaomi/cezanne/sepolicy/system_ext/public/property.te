@@ -1,0 +1,4 @@
+# CezanneParts' choices that vendor code reads (persist.cezanne.*: the
+# pop-up camera's lights, the camcorder profile): set by the system app,
+# read by the lights HAL and vendor init
+system_public_prop(cezanne_settings_prop)

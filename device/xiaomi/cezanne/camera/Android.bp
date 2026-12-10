@@ -1,0 +1,76 @@
+// Camera HAL for the Redmi K30 Ultra: AIDL camera provider V1 on the czcam
+// engine (libcamera simple pipeline + software ISP on the GPU; built with
+// the NDK by camera/build-libcamera.sh, prebuilt in device/xiaomi/cezanne-camera).
+
+cc_binary {
+    name: "android.hardware.camera.provider-service.cezanne",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.camera.provider-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.camera.provider-service.cezanne.xml"],
+    srcs: [
+        "Device.cpp",
+        "Eis.cpp",
+        "Faces.cpp",
+        ":cezanne_face_engine_srcs",
+        "Gpu.cpp",
+        "Jpeg.cpp",
+        "Metadata.cpp",
+        "Provider.cpp",
+        "Session.cpp",
+        "Torch.cpp",
+        "VendorTags.cpp",
+        "service.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    include_dirs: [
+        "external/minigbm/cros_gralloc",
+        "device/xiaomi/cezanne/face",
+    ],
+    defaults: ["android.hardware.power-ndk_shared"],
+    required: ["cezanne-face-yunet"],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V1-ndk",
+        "android.hardware.camera.provider-V1-ndk",
+        "libEGL",
+        "libGLESv2",
+        "libGLESv3",
+        "libbase",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libczcam",
+        "libexif",
+        "libgralloctypes",
+        "libhardware",
+        "libhidlbase",
+        "libjpeg",
+        "liblog",
+        "libonnxruntime",
+        "libsync",
+        "libui",
+        "libutils",
+    ],
+    static_libs: [
+        "android.hardware.camera.common-helper",
+        "libaidlcommonsupport",
+        "libyuv_static",
+    ],
+}
+
+// raw frames from a CAMSV channel without libcamera (sensor mode bring-up)
+cc_binary {
+    name: "camsv-test",
+    vendor: true,
+    srcs: ["camsv-test.c"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}

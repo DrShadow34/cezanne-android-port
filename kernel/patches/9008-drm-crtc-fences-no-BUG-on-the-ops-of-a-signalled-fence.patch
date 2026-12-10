@@ -1,0 +1,34 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] drm: crtc fences: no BUG on the ops of a signalled fence
+
+kernel BUG at drivers/gpu/drm/drm_crtc.c:161, twice on Android (2026-11-16):
+SystemUI's RenderThread in sync_file_ioctl -> sync_file_get_name ->
+dma_fence_driver_name -> drm_crtc_fence_get_driver_name. fence_to_crtc()
+insists on fence->ops == &drm_crtc_fence_ops, but the ops of a fence are
+cleared when it is signalled; dma_fence_driver_name() reads them under RCU
+and calls through them, and the fence was signalled in between (the page
+flip of the frame the out-fence belongs to).
+
+The callbacks are only reachable through these ops: the check is dropped.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/gpu/drm/drm_crtc.c b/drivers/gpu/drm/drm_crtc.c
+--- a/drivers/gpu/drm/drm_crtc.c	2026-11-16 22:51:01.469377596 +0100
++++ b/drivers/gpu/drm/drm_crtc.c	2026-11-16 22:51:01.475272366 +0100
+@@ -156,9 +156,14 @@ static void drm_crtc_crc_fini(struct drm
+ 
+ static const struct dma_fence_ops drm_crtc_fence_ops;
+ 
++/*
++ * Only called through drm_crtc_fence_ops. No check of fence->ops here: a
++ * signalled fence has them cleared, and dma_fence_driver_name() /
++ * dma_fence_timeline_name() of another thread (SYNC_IOC_FILE_INFO on an
++ * out-fence) may have fetched the ops just before that.
++ */
+ static struct drm_crtc *fence_to_crtc(struct dma_fence *fence)
+ {
+-	BUG_ON(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops);
+ 	return container_of(fence->extern_lock, struct drm_crtc, fence_lock);
+ }
+ 

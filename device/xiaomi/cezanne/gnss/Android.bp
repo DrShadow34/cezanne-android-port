@@ -1,0 +1,59 @@
+// GNSS HAL: IGnss over our own receiver (receiver/, from the Arch port's
+// cezanne-gnssd) on the CONNSYS GNSS DSPs (/dev/gpsdl0 / 1)
+cc_binary {
+    name: "android.hardware.gnss-service.cezanne",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.gnss-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.gnss-service.cezanne.xml"],
+    required: ["cezanne-gnss-orbits"],
+    srcs: [
+        "Gnss.cpp",
+        "service.cpp",
+        "receiver/gnss-cache.cpp",
+        "receiver/gnss-dsp.c",
+        "receiver/gnss-nav.c",
+        "receiver/gnss-orbits.c",
+        "receiver/gnss-receiver.c",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        // the receiver's C (the Arch port's, kept as it is)
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-missing-field-initializers",
+        "-Wno-unused-function",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-format",
+    ],
+    conlyflags: ["-std=gnu11"],
+    shared_libs: [
+        "android.hardware.gnss-V7-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libhardware_legacy",
+        "libjsoncpp",
+        "liblog",
+        "libutils",
+        "libz",
+    ],
+}
+
+// the orbit files' download (a HAL may not use the network)
+cc_binary {
+    name: "cezanne-gnss-orbits",
+    vendor: true,
+    srcs: ["gnss-orbits-fetch.cpp"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    shared_libs: [
+        "libbase",
+        "libcurl",
+        "liblog",
+        "libz",
+    ],
+}

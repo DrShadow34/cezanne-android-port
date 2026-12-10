@@ -1,0 +1,286 @@
+--- a/cezanne-upscaled
++++ b/cezanne-upscaled
+@@ -13,7 +13,10 @@
+ 
+ Socket-activated (cezanne-upscaled.socket: /run/cezanne-upscale.sock,
+ SOCK_SEQPACKET, group video), one job at a time, exits when idle; the APU
+-is powered only while a job runs. The device stays root's (the MDLA reaches
++is powered only while a job runs. On Android (android17-cezanne) the
++cezanne-ai service starts it on demand: it listens on $CEZANNE_AI_SOCKET
++itself, the models are in $CEZANNE_AI_MODELS, and a kernel wake lock keeps
++the system up during a job. The device stays root's (the MDLA reaches
+ all memory): clients only hand over pixels.
+ 
+ Protocol: the client sends {"job": "upscale" (default) | "segment" | "depth",
+@@ -26,6 +29,19 @@
+   depth     256 x 256 float32, relative inverse depth (larger = nearer,
+             arbitrary scale and offset); the picture 256 x 256 (else taken
+             nearest)
++  portrait  (Android) the background blurred around the subject (portrait.py):
++            the picture is YUV 4:2:0, I420 (W x H Y, then U and V at half
++            resolution) in and out; "rotation" (0 / 90 / 180 / 270,
++            clockwise to upright), "model" (objects / people), "strength";
++            replies {"ok": true, "subject": area, ...}, subject 0 and the
++            picture unchanged when there is none
++  night     (Android) a burst merged into one picture (night.py): "frames"
++            I420 pictures back to back in, one out; replies {"ok": true,
++            "reference": i, ...}
++  hdr       (Android) an exposure bracket fused into one picture (hdr.py):
++            "frames" I420 pictures back to back in, one out, "exposures"
++            (each frame's exposure time x gain, any unit); replies
++            {"ok": true, "reference": i, ...}
+   frames    "scale": 2 | 4, frames up to 1080p, sW x sH x 3 bytes; replies
+             {"ready": true}, then the client writes a frame into the first
+             memfd and sends {"frame": i}, the reply {"done": i} means the
+@@ -47,14 +63,16 @@
+ import numpy as np
+ from x4plus_mdla import X4Plus, load_model, pick_tile
+ 
+-MODEL = os.environ.get('CEZANNE_UPSCALE_MODEL', '/usr/share/cezanne-upscale/x4plus-int16.npz')
+-SEG_MODELS = {'objects': '/usr/share/cezanne-upscale/u2net-int16.npz',
+-	      'people': '/usr/share/cezanne-upscale/u2net-human-int16.npz',
+-	      'small': '/usr/share/cezanne-upscale/u2netp-int16.npz'}
++MODELS = os.environ.get('CEZANNE_AI_MODELS', '/usr/share/cezanne-upscale')
++MODEL = os.environ.get('CEZANNE_UPSCALE_MODEL', MODELS + '/x4plus-int16.npz')
++SEG_MODELS = {'objects': MODELS + '/u2net-int16.npz',
++	      'people': MODELS + '/u2net-human-int16.npz',
++	      'small': MODELS + '/u2netp-int16.npz'}
+ SEG_SIZE = 320
+-DEPTH_MODEL = '/usr/share/cezanne-upscale/midas-int16.npz'
++DEPTH_MODEL = MODELS + '/midas-int16.npz'
+ DEPTH_SIZE = 256
+-COMPACT_MODEL = os.environ.get('CEZANNE_COMPACT_MODEL', '/usr/share/cezanne-upscale/compact-x%s.npz')
++COMPACT_MODEL = os.environ.get('CEZANNE_COMPACT_MODEL', MODELS + '/compact-x%s.npz')
++ANDROID = 'CEZANNE_AI_SOCKET' in os.environ
+ FRAME_PIXELS = 2_100_000			# frames up to 1080p (2x: 4K)
+ IDLE = 30				# s without a client: exit
+ MAX_PIXELS = 64 << 20			# input
+@@ -94,12 +112,21 @@
+ 
+ class Inhibit:
+ 	"""no system sleep during a job (systemd-inhibit closes all but stdio,
+-	so it cannot wrap the socket-activated daemon itself)"""
++	so it cannot wrap the socket-activated daemon itself; Android: a kernel
++	wake lock)"""
+ 	def __enter__(self):
++		if ANDROID:
++			with open('/sys/power/wake_lock', 'w') as f:
++				f.write('cezanne-ai')
++			return
+ 		self.p = subprocess.Popen(['systemd-inhibit', '--what=sleep', '--who=cezanne-upscaled',
+ 					   '--why=AI on the APU', '--mode=block', 'sleep', 'infinity'])
+ 
+ 	def __exit__(self, *a):
++		if ANDROID:
++			with open('/sys/power/wake_unlock', 'w') as f:
++				f.write('cezanne-ai')
++			return
+ 		self.p.terminate()
+ 		self.p.wait()
+ 
+@@ -136,6 +163,25 @@
+ 			out_size = 16 * w * h * 3
+ 		elif kind == 'depth':
+ 			out_size = DEPTH_SIZE * DEPTH_SIZE * 4
++		elif kind == 'portrait':
++			out_size = w * h + 2 * (w // 2) * (h // 2)
++			if w % 2 or h % 2:
++				raise ValueError('portrait: even sizes only')
++			if req.get('model', 'people') not in ('objects', 'people'):
++				raise ValueError(f'portrait: unknown model {req["model"]}')
++		elif kind == 'night':
++			out_size = w * h + 2 * (w // 2) * (h // 2)
++			count = int(req.get('frames', 0))
++			if w % 2 or h % 2 or not 2 <= count <= 8:
++				raise ValueError('night: even sizes, 2..8 frames')
++		elif kind == 'hdr':
++			out_size = w * h + 2 * (w // 2) * (h // 2)
++			count = int(req.get('frames', 0))
++			exposures = [float(e) for e in req.get('exposures', [])]
++			if w % 2 or h % 2 or not 2 <= count <= 5:
++				raise ValueError('hdr: even sizes, 2..5 frames')
++			if len(exposures) != count or min(exposures) <= 0:
++				raise ValueError('hdr: one positive exposure per frame')
+ 		elif kind == 'segment':
+ 			out_size = SEG_SIZE * SEG_SIZE * 4
+ 			if req.get('model', 'objects') not in ('objects', 'people'):
+@@ -150,22 +196,41 @@
+ 			raise ValueError(f'unknown job {kind}')
+ 		if not 0 < w * h <= MAX_PIXELS or min(w, h) < 1:
+ 			raise ValueError(f'bad size {w}x{h}')
+-		if os.fstat(fds[0]).st_size < w * h * 3 or os.fstat(fds[1]).st_size < out_size:
++		in_size = (out_size if kind == 'portrait' else out_size * count if kind in ('night', 'hdr')
++			   else w * h * 3)
++		if os.fstat(fds[0]).st_size < in_size or os.fstat(fds[1]).st_size < out_size:
+ 			raise ValueError('memfds too small')
+-		mi = mmap.mmap(fds[0], w * h * 3, prot=mmap.PROT_READ)
++		mi = mmap.mmap(fds[0], in_size, prot=mmap.PROT_READ)
+ 		mo = mmap.mmap(fds[1], out_size)
+ 	finally:
+ 		for fd in fds:
+ 			os.close(fd)
++	if kind in ('portrait', 'night', 'hdr'):
++		try:
++			with Inhibit():
++				if kind == 'portrait':
++					portrait_job(conn, models, mi, mo, w, h, req)
++				elif kind == 'hdr':
++					hdr_job(conn, mi, mo, w, h, int(req['frames']),
++						[float(e) for e in req['exposures']])
++				else:
++					night_job(conn, mi, mo, w, h, int(req['frames']))
++		finally:
++			mo.flush()
++			mi.close()
++			mo.close()
++		return
+ 	img = np.frombuffer(mi, np.uint8).reshape(h, w, 3)
+ 	out = mask = None
+ 	try:
+ 		if kind == 'segment':
+ 			mask = np.frombuffer(mo, np.float32).reshape(SEG_SIZE, SEG_SIZE)
+-			segment(conn, models, img[..., ::-1] if bgr else img, mask, req.get('model', 'objects'))
++			with Inhibit():
++				segment(conn, models, img[..., ::-1] if bgr else img, mask, req.get('model', 'objects'))
+ 		elif kind == 'depth':
+ 			mask = np.frombuffer(mo, np.float32).reshape(DEPTH_SIZE, DEPTH_SIZE)
+-			depth(conn, models.get('depth'), img[..., ::-1] if bgr else img, mask)
++			with Inhibit():
++				depth(conn, models.get('depth'), img[..., ::-1] if bgr else img, mask)
+ 		else:
+ 			r = 4 if kind == 'upscale' else scale
+ 			out = np.frombuffer(mo, np.uint8).reshape(r * h, r * w, 3)
+@@ -245,6 +310,106 @@
+ 	reply(conn, ok=True, seconds=round(s, 2))
+ 
+ 
++def seg_net(models, model):
++	"""U^2-Net for `model`; the small salient one without the DMA buffer"""
++	import u2net_mdla
++	try:
++		kind = 'segment-' + model
++		return u2net_mdla.U2Net(models.get(kind)), kind
++	except OSError as e:
++		if e.errno not in (errno.ENOMEM, errno.EINVAL):
++			raise
++		log('no DMA buffer for U^2-Net, the small one')
++		kind = 'segment-small'
++		return u2net_mdla.U2Net(models.get(kind)), kind
++
++
++def portrait_job(conn, models, mi, mo, w, h, req):
++	"""portrait.py on an I420 picture: the mask and depth networks here"""
++	import depth_mdla
++	import midas
++	import portrait
++	import seg16
++	t = time.monotonic()
++	n, c = w * h, (w // 2) * (h // 2)
++	y = np.frombuffer(mi, np.uint8, n).reshape(h, w)
++	u = np.frombuffer(mi, np.uint8, c, n).reshape(h // 2, w // 2)
++	v = np.frombuffer(mi, np.uint8, c, n + c).reshape(h // 2, w // 2)
++	model = req.get('model', 'people')
++
++	def segment_fn(rgb):
++		net, kind = seg_net(models, model)
++		try:
++			return net.run(seg16.normalise(np.ascontiguousarray(rgb)))
++		finally:
++			net.close()
++
++	def depth_fn(rgb):
++		net = depth_mdla.Depth(models.get('depth'))
++		try:
++			return net.run(midas.normalise(np.ascontiguousarray(rgb).astype(np.float32) / 255))
++		finally:
++			net.close()
++
++	r = portrait.portrait(y, u, v, int(req.get('rotation', 0)) % 360, model == 'people',
++			      segment_fn, depth_fn, float(req.get('strength', 1.0)), log)
++	out = np.frombuffer(mo, np.uint8, n + 2 * c)
++	if r is None:
++		out[:] = np.frombuffer(mi, np.uint8, n + 2 * c)
++		info = {'subject': 0}
++	else:
++		out[:n] = r[0].ravel()
++		out[n:n + c] = r[1].ravel()
++		out[n + c:] = r[2].ravel()
++		info = r[3]
++	y = u = v = out = None
++	s = time.monotonic() - t
++	log(f'portrait {w}x{h} ({model}) in {s:.2f} s: {info}')
++	reply(conn, ok=True, seconds=round(s, 2), **info)
++
++
++def i420_frames(mi, w, h, count):
++	"""views of `count` I420 pictures back to back"""
++	n, c = w * h, (w // 2) * (h // 2)
++	frames = []
++	for i in range(count):
++		o = i * (n + 2 * c)
++		frames.append((np.frombuffer(mi, np.uint8, n, o).reshape(h, w),
++			       np.frombuffer(mi, np.uint8, c, o + n).reshape(h // 2, w // 2),
++			       np.frombuffer(mi, np.uint8, c, o + n + c).reshape(h // 2, w // 2)))
++	return frames
++
++
++def i420_out(mo, w, h, y, u, v):
++	n, c = w * h, (w // 2) * (h // 2)
++	out = np.frombuffer(mo, np.uint8, n + 2 * c)
++	out[:n] = y.ravel()
++	out[n:n + c] = u.ravel()
++	out[n + c:] = v.ravel()
++
++
++def night_job(conn, mi, mo, w, h, count):
++	"""night.py on a burst of I420 pictures"""
++	import night
++	t = time.monotonic()
++	y, u, v, info = night.night(i420_frames(mi, w, h, count), log)
++	i420_out(mo, w, h, y, u, v)
++	s = time.monotonic() - t
++	log(f'night {count} x {w}x{h} in {s:.2f} s: {info}')
++	reply(conn, ok=True, seconds=round(s, 2), reference=info['reference'], frames=count)
++
++
++def hdr_job(conn, mi, mo, w, h, count, exposures):
++	"""hdr.py on an exposure bracket of I420 pictures"""
++	import hdr
++	t = time.monotonic()
++	y, u, v, info = hdr.hdr(i420_frames(mi, w, h, count), exposures, log)
++	i420_out(mo, w, h, y, u, v)
++	s = time.monotonic() - t
++	log(f'hdr {count} x {w}x{h} in {s:.2f} s: {info}')
++	reply(conn, ok=True, seconds=round(s, 2), reference=info['reference'], frames=count)
++
++
+ def segment(conn, models, img, out, model):
+ 	"""U^2-Net (`model`: objects / people) on one MDLA core: ~3 s (the
+ 	APU's power-up and the network's setup included); the small salient one
+@@ -297,8 +462,25 @@
+ 	reply(conn, ok=True, seconds=round(s, 1))
+ 
+ 
++def listen_android(path):
++	"""the cezanne-ai service's socket, in a directory only root reaches"""
++	try:
++		os.unlink(path)
++	except FileNotFoundError:
++		pass
++	s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
++	s.bind(path)
++	os.chmod(path, 0o600)
++	s.listen(8)
++	log(f'listening on {path}')
++	return s
++
++
+ def main():
+-	lsock = socket.socket(fileno=3)		# from cezanne-upscaled.socket
++	if ANDROID:
++		lsock = listen_android(os.environ['CEZANNE_AI_SOCKET'])
++	else:
++		lsock = socket.socket(fileno=3)		# from cezanne-upscaled.socket
+ 	lsock.settimeout(IDLE)
+ 	models = Models()
+ 	while True:

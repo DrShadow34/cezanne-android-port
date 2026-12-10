@@ -1,0 +1,102 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] usb: gadget: udc: Android's android_usb state device
+
+Android's UsbService creates its device manager (USB function switching:
+MTP, PTP, tethering, MIDI, accessory) only when /sys/class/android_usb
+exists, and follows USB_STATE uevents of android0 there. Android kernels
+have that in the configfs gadget (CONFIG_USB_CONFIGFS_UEVENT, not in
+mainline); here it is derived from the gadget's state in the UDC core.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+--- a/drivers/usb/gadget/udc/core.c	2026-11-17 02:46:00.971443849 +0100
++++ b/drivers/usb/gadget/udc/core.c	2026-11-17 02:46:00.977850324 +0100
+@@ -1121,6 +1121,55 @@ EXPORT_SYMBOL_GPL(usb_gadget_check_confi
+ 
+ /* ------------------------------------------------------------------------- */
+ 
++/*
++ * Android's USB device manager (frameworks/base UsbDeviceManager) is only
++ * created when /sys/class/android_usb exists, reads android0/state there and
++ * follows USB_STATE=DISCONNECTED / CONNECTED / CONFIGURED uevents of
++ * /devices/virtual/android_usb/android0: what Android kernels' configfs
++ * gadget (CONFIG_USB_CONFIGFS_UEVENT) provides. Here from the gadget's
++ * state, for any gadget driver.
++ */
++static const struct class android_usb_class = {
++	.name = "android_usb",
++};
++static struct device *android_usb_dev;
++static const char *android_usb_state = "DISCONNECTED";
++
++static ssize_t android_usb_state_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s\n", READ_ONCE(android_usb_state));
++}
++static struct device_attribute android_usb_state_attr =
++	__ATTR(state, 0444, android_usb_state_show, NULL);
++
++static void android_usb_uevent(const char *state)
++{
++	char env[32];
++	char *envp[] = { env, NULL };
++
++	WRITE_ONCE(android_usb_state, state);
++	snprintf(env, sizeof(env), "USB_STATE=%s", state);
++	kobject_uevent_env(&android_usb_dev->kobj, KOBJ_CHANGE, envp);
++}
++
++static void android_usb_report(enum usb_device_state state)
++{
++	static const char * const names[] = { "DISCONNECTED", "CONNECTED", "CONFIGURED" };
++	const char *old = android_usb_state, *new;
++
++	if (!android_usb_dev || state == USB_STATE_SUSPENDED)
++		return;
++	new = names[state == USB_STATE_CONFIGURED ? 2 :
++		    state == USB_STATE_DEFAULT || state == USB_STATE_ADDRESS ? 1 : 0];
++	if (new == old)
++		return;
++	/* the framework wants to see the connection before the configuration */
++	if (new == names[2] && old == names[0])
++		android_usb_uevent(names[1]);
++	android_usb_uevent(new);
++}
++
+ static void usb_gadget_state_work(struct work_struct *work)
+ {
+ 	struct usb_gadget *gadget = work_to_gadget(work);
+@@ -1128,6 +1177,7 @@ static void usb_gadget_state_work(struct
+ 
+ 	if (udc)
+ 		sysfs_notify(&udc->dev.kobj, NULL, "state");
++	android_usb_report(gadget->state);
+ }
+ 
+ void usb_gadget_set_state(struct usb_gadget *gadget,
+@@ -1964,9 +2014,21 @@ static int __init usb_udc_init(void)
+ 		return rc;
+ 
+ 	rc = bus_register(&gadget_bus_type);
+-	if (rc)
++	if (rc) {
+ 		class_unregister(&udc_class);
+-	return rc;
++		return rc;
++	}
++
++	/* optional (see android_usb_report()) */
++	if (!class_register(&android_usb_class)) {
++		android_usb_dev = device_create(&android_usb_class, NULL, MKDEV(0, 0),
++						NULL, "android0");
++		if (IS_ERR(android_usb_dev))
++			android_usb_dev = NULL;
++		else if (device_create_file(android_usb_dev, &android_usb_state_attr))
++			dev_warn(android_usb_dev, "no state attribute\n");
++	}
++	return 0;
+ }
+ subsys_initcall(usb_udc_init);
+ 

@@ -1,0 +1,25 @@
+// The CameraX extensions vendor library (androidx.camera.extensions.impl) for
+// the Redmi K30 Ultra: AOSP's sample (frameworks/ex/camera2/extensions/
+// sample, Apache-2.0) with Bokeh (the APU's networks), Night (burst merge)
+// and HDR (exposure bracket fusion) through the CezanneAi system service
+// (../sdk); the sample's other modes are off.
+// Loaded into camera apps (Aperture) by CameraX as the shared library
+// androidx.camera.extensions.impl (its jar has its own name: AOSP's sample
+// module installs androidx.camera.extensions.impl.jar).
+java_library {
+    name: "cezanne-camera-extensions",
+    installable: true,
+    srcs: ["src/**/*.java"],
+    static_libs: ["cezanne-ai-sdk"],
+    sdk_version: "current",
+    vendor: true,
+    required: ["cezanne_camera_extensions.xml"],
+}
+
+prebuilt_etc {
+    name: "cezanne_camera_extensions.xml",
+    src: "camera_extensions.xml",
+    filename: "androidx.camera.extensions.impl.xml",
+    sub_dir: "permissions",
+    vendor: true,
+}

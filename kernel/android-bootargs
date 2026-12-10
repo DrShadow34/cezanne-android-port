@@ -1,0 +1,16 @@
+# Kernel command line words for Android, after the board's own (the DTS
+# bootargs minus Arch's watchdog / console / splash words). lk's
+# androidboot.* are appended by the shim; Android's init keeps the first
+# value of a key, so these win. watchdog.open_timeout: unless something
+# opens /dev/watchdog (watchdogd, once adbd runs) the hardware watchdog
+# resets a hung boot after 10 minutes, which the shim counts as failed.
+# loglevel=7 (bring-up): init's INFO lines reach pstore's console log.
+# fbcon=map:1: the text console is bound to a framebuffer that does not
+# exist, so the kernel log stays off the panel: lk's logo until the boot
+# animation (was console=tty0: the log scrolled over the screen).
+fbcon=map:1
+loglevel=7
+watchdog.open_timeout=600
+firmware_class.path=/vendor/firmware
+loop.max_part=7
+androidboot.hardware=cezanne

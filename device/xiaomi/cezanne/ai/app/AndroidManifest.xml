@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The APU's networks for apps: forwards org.cezanne.ai.IAiService to the
+     vendor service vendor.cezanne.ai (which takes system callers only). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.cezanne.ai"
+    android:sharedUserId="android.uid.system">
+
+    <application
+        android:label="@string/app_name"
+        android:directBootAware="true"
+        android:forceQueryable="true">
+        <!-- any app, the camera extensions library inside camera apps included -->
+        <service
+            android:name=".service.AiService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.cezanne.ai.BIND" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,18 @@
+simple ipa: af: the first scan starts after 10 frames
+
+The wait for the automatic exposure is its own (kEvStableFrames), and
+the lens is at the scan's first position by then now that the driver
+does not lose the move. Shorter settle times between the steps (3 frames
+for 4) spread the results: left alone.
+---
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -90,7 +90,7 @@
+ constexpr double kPlateauRatio = 0.8;
+ constexpr double kLostRatio = 0.3;
+ /* first scan after start: let the AGC converge */
+-constexpr unsigned int kStartupFrames = 20;
++constexpr unsigned int kStartupFrames = 10;
+ /*
+  * A stream in the same sensor mode keeps the focus of the one before (a
+  * still capture's, a recording's after the viewfinder's).  After a pause

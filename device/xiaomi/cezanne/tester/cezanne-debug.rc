@@ -1,0 +1,11 @@
+# Tester builds only (tester.mk): the debug collector, from post-fs-data
+# until its archive is in Download (cezanne-debug.sh)
+service cezanne-debug /system_ext/bin/cezanne-debug.sh
+    class late_start
+    user root
+    group root log system
+    oneshot
+    disabled
+
+on post-fs-data
+    start cezanne-debug

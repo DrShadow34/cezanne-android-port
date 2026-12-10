@@ -1,0 +1,271 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] panel-xiaomi-j10: hbm_sync, the HBM mode switched with a frame
+
+Android's fingerprint HAL puts the panel in its FOD brightness for a touch
+and SystemUI dims the screen around the spot for that time. The dim layer
+comes and goes with one frame; a write to the hbm attribute lands whenever
+its DCS commands get the link (0.3 ms idle, 25-35 ms with frames in
+flight), so the two missed each other by up to three frames either way: a
+bright or dark blink of the whole screen on some touches (filmed at 120
+fps).
+
+hbm_sync takes the mode for the next commit: the crtc calls the panel
+around each commit's frame (mtk_drm_set_frame_hook()), and the DCS goes
+out between the previous frame and that one, or with the module parameter
+hbm_sync_post after it. The panel shows its FOD brightness two refreshes
+after the commands (leaving it is immediate): the frame that comes with
+it is held back that long (hbm_sync_on_us; the panel is taken out of its
+60 Hz idle scan first). Without a commit in hbm_sync_ms (400: a late frame
+of a busy SystemUI was seen 250 ms after the pointer) the mode is applied
+as it is.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c	2026-11-16 14:47:13.145317763 +0100
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c	2026-11-16 16:02:34.550571441 +0100
+@@ -130,6 +130,10 @@ struct mtk_crtc_state {
+ /* crtc of the command-mode panel (mtk_drm_set_output_gain()) */
+ static struct mtk_crtc *mtk_gain_crtc;
+ 
++/* mtk_drm_set_frame_hook() */
++static void (*mtk_frame_hook)(void *data, bool sent);
++static void *mtk_frame_hook_data;
++
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+ /*
+  * Command-mode frames through the GCE: it reprograms the pipeline and
+@@ -1321,6 +1325,30 @@ void mtk_drm_set_output_gain(unsigned in
+ }
+ EXPORT_SYMBOL_GPL(mtk_drm_set_output_gain);
+ 
++/*
++ * A hook around each commit's frame to the command-mode panel, in the commit
++ * thread: before the frame is put together (sent false: DCS sent from it
++ * reaches the panel after the previous frame and before this one, and the
++ * frame waits for the hook) and once it is on its way (sent true: DCS goes
++ * after it). For panel settings that have to change with a frame's content
++ * (the FOD brightness under userspace's dim layer).
++ */
++void mtk_drm_set_frame_hook(void (*hook)(void *data, bool sent), void *data)
++{
++	WRITE_ONCE(mtk_frame_hook, NULL);
++	mtk_frame_hook_data = data;
++	WRITE_ONCE(mtk_frame_hook, hook);
++}
++EXPORT_SYMBOL_GPL(mtk_drm_set_frame_hook);
++
++static void mtk_crtc_frame_hook(struct mtk_crtc *mtk_crtc, bool sent)
++{
++	void (*hook)(void *data, bool sent) = READ_ONCE(mtk_frame_hook);
++
++	if (hook && mtk_crtc->cmd_dsi)
++		hook(mtk_frame_hook_data, sent);
++}
++
+ static void mtk_crtc_color_set(struct mtk_crtc *mtk_crtc,
+ 			       const struct drm_crtc_state *crtc_state)
+ {
+@@ -1374,7 +1402,9 @@ static void mtk_crtc_atomic_flush(struct
+ 
+ 	if (color_changed)
+ 		mtk_crtc_color_set(mtk_crtc, crtc->state);
++	mtk_crtc_frame_hook(mtk_crtc, false);
+ 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
++	mtk_crtc_frame_hook(mtk_crtc, true);
+ }
+ 
+ static const struct drm_crtc_funcs mtk_crtc_funcs = {
+diff -urp a/drivers/gpu/drm/mediatek/mtk_crtc.h b/drivers/gpu/drm/mediatek/mtk_crtc.h
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.h	2026-11-16 14:47:13.145660586 +0100
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.h	2026-11-16 16:02:34.550594622 +0100
+@@ -16,6 +16,7 @@
+ 
+ void mtk_crtc_commit(struct drm_crtc *crtc);
+ void mtk_drm_set_output_gain(unsigned int gain);
++void mtk_drm_set_frame_hook(void (*hook)(void *data, bool sent), void *data);
+ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
+ 		    unsigned int path_len, int priv_data_index,
+ 		    const struct mtk_drm_route *conn_routes,
+diff -urp a/drivers/gpu/drm/panel/panel-xiaomi-j10-38-08-0a.c b/drivers/gpu/drm/panel/panel-xiaomi-j10-38-08-0a.c
+--- a/drivers/gpu/drm/panel/panel-xiaomi-j10-38-08-0a.c	2026-11-16 14:47:13.146276918 +0100
++++ b/drivers/gpu/drm/panel/panel-xiaomi-j10-38-08-0a.c	2026-11-16 16:02:34.550750608 +0100
+@@ -51,6 +51,9 @@ struct j10_panel {
+ 	/* sysfs hbm: J10_HBM_* (sunlight boost, fingerprint spot) */
+ 	int hbm;
+ 	int hbm_applied;
++	/* sysfs hbm_sync: the mode that goes out with the next frame, or -1 */
++	int hbm_next;
++	struct delayed_work hbm_sync_work;
+ 	/* sysfs color_mode (J10_COLOR_*), P3 while HDR output is on */
+ 	int color_mode;
+ 	int color_applied;
+@@ -511,11 +514,14 @@ static bool j10_high_refresh(struct drm_
+ 
+ #if IS_BUILTIN(CONFIG_DRM_MEDIATEK)
+ void mtk_drm_set_output_gain(unsigned int gain);
++void mtk_drm_set_frame_hook(void (*hook)(void *data, bool sent), void *data);
+ void mtk_dsi_set_idle_cb(struct mipi_dsi_host *host,
+ 			 void (*cb)(void *data, bool idle), void *data,
+ 			 unsigned int idle_ms);
+ #else
+ static inline void mtk_drm_set_output_gain(unsigned int gain) { }
++static inline void mtk_drm_set_frame_hook(void (*hook)(void *data, bool sent),
++					  void *data) { }
+ static inline void mtk_dsi_set_idle_cb(struct mipi_dsi_host *host,
+ 				       void (*cb)(void *data, bool idle),
+ 				       void *data, unsigned int idle_ms) { }
+@@ -852,6 +858,7 @@ static ssize_t hbm_store(struct device *
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&ctx->lock);
++	WRITE_ONCE(ctx->hbm_next, -1);
+ 	ctx->hbm = val;
+ 	j10_hbm_apply(ctx);
+ 	mutex_unlock(&ctx->lock);
+@@ -859,6 +866,111 @@ static ssize_t hbm_store(struct device *
+ }
+ static DEVICE_ATTR_RW(hbm);
+ 
++/*
++ * hbm_sync: the mode switched with a frame instead of at once. Userspace
++ * dims the screen around the FOD spot while the panel is at its FOD
++ * brightness: the dim layer comes and goes with one frame, and a switch at
++ * any other moment shows as a blink of the whole screen (a write to hbm
++ * takes 0.3 ms on an idle link and 25-35 ms with frames in flight). The
++ * mode written here goes to the panel around the next commit's frame
++ * (j10_frame_hook()): before it, or with hbm_sync_post after it; the frame
++ * waits hbm_sync_on_us / hbm_sync_off_us for the panel.
++ * Without a commit in hbm_sync_ms it is applied as it is.
++ */
++static bool hbm_sync_post;
++module_param(hbm_sync_post, bool, 0644);
++MODULE_PARM_DESC(hbm_sync_post, "hbm_sync: switch after the frame instead of before it");
++
++static unsigned int hbm_sync_ms = 400;
++module_param(hbm_sync_ms, uint, 0644);
++MODULE_PARM_DESC(hbm_sync_ms, "hbm_sync: applied after this time without a frame (ms)");
++
++/*
++ * The panel shows its FOD brightness about 1.5 120 Hz refreshes after the
++ * commands (filmed at 120 fps; leaving it is immediate): the frame that comes
++ * with it is held back that long. By time, not by TE: after a second without
++ * frames the panel scans at 60 Hz (j10_idle_cb()), and it is told to leave
++ * that first, so the frame finds a 120 Hz TE to go out at.
++ */
++static unsigned int hbm_sync_on_us = 12000;
++module_param(hbm_sync_on_us, uint, 0644);
++MODULE_PARM_DESC(hbm_sync_on_us, "hbm_sync: the frame waits this long after the switch to the FOD brightness (us)");
++
++static unsigned int hbm_sync_off_us;
++module_param(hbm_sync_off_us, uint, 0644);
++MODULE_PARM_DESC(hbm_sync_off_us, "hbm_sync: the frame waits this long after the switch from the FOD brightness (us)");
++
++/* 1: the panel went to the FOD brightness, 0: to another mode, -1: no change */
++static int j10_hbm_sync_apply(struct j10_panel *ctx, bool frame)
++{
++	int ret = -1;
++
++	mutex_lock(&ctx->lock);
++	if (ctx->hbm_next >= 0) {
++		int was = ctx->hbm_applied;
++
++		if (frame && ctx->hbm_next == J10_HBM_FOD && ctx->powered &&
++		    ctx->high_refresh && !ctx->doze) {
++			struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++			j10_set_refresh(&dsi_ctx, true);
++		}
++		ctx->hbm = ctx->hbm_next;
++		WRITE_ONCE(ctx->hbm_next, -1);
++		j10_hbm_apply(ctx);
++		if (ctx->hbm_applied != was)
++			ret = ctx->hbm_applied == J10_HBM_FOD;
++	}
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++/* commit thread, around each frame (mtk_drm_set_frame_hook()) */
++static void j10_frame_hook(void *data, bool sent)
++{
++	struct j10_panel *ctx = data;
++	unsigned int us;
++	int on;
++
++	if (READ_ONCE(ctx->hbm_next) < 0 || sent != READ_ONCE(hbm_sync_post))
++		return;
++	on = j10_hbm_sync_apply(ctx, true);
++	if (on < 0 || sent)
++		return;
++	us = min(on ? READ_ONCE(hbm_sync_on_us) : READ_ONCE(hbm_sync_off_us),
++		 100000u);
++	if (us)
++		usleep_range(us, us + 200);
++}
++
++static void j10_hbm_sync_work(struct work_struct *work)
++{
++	j10_hbm_sync_apply(container_of(to_delayed_work(work), struct j10_panel,
++					hbm_sync_work), false);
++}
++
++static ssize_t hbm_sync_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t len)
++{
++	struct j10_panel *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > J10_HBM_FOD)
++		return -EINVAL;
++
++	mutex_lock(&ctx->lock);
++	WRITE_ONCE(ctx->hbm_next, val);
++	mutex_unlock(&ctx->lock);
++	mod_delayed_work(system_wq, &ctx->hbm_sync_work,
++			 msecs_to_jiffies(READ_ONCE(hbm_sync_ms)));
++	return len;
++}
++static DEVICE_ATTR_WO(hbm_sync);
++
+ /* DC dimming: 1 holds the panel at J10_DC_LEVEL and dims the pixels */
+ static ssize_t dc_dimming_show(struct device *dev,
+ 			       struct device_attribute *attr, char *buf)
+@@ -1033,6 +1145,7 @@ static DEVICE_ATTR_WO(dcs);
+ 
+ static struct attribute *j10_attrs[] = {
+ 	&dev_attr_hbm.attr,
++	&dev_attr_hbm_sync.attr,
+ 	&dev_attr_dc_dimming.attr,
+ 	&dev_attr_doze.attr,
+ 	&dev_attr_color_mode.attr,
+@@ -1080,6 +1193,8 @@ static int j10_probe(struct mipi_dsi_dev
+ 	ctx->dsi = dsi;
+ 	ctx->lk_on = true;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
++	ctx->hbm_next = -1;
++	INIT_DELAYED_WORK(&ctx->hbm_sync_work, j10_hbm_sync_work);
+ 	ret = devm_mutex_init(dev, &ctx->lock);
+ 	if (ret)
+ 		return ret;
+@@ -1149,6 +1264,7 @@ static int j10_probe(struct mipi_dsi_dev
+ 	}
+ 	ctx->idle_ms = J10_IDLE_MS;
+ 	mtk_dsi_set_idle_cb(dsi->host, j10_idle_cb, ctx, ctx->idle_ms);
++	mtk_drm_set_frame_hook(j10_frame_hook, ctx);
+ 	return 0;
+ }
+ 
+@@ -1156,6 +1272,8 @@ static void j10_remove(struct mipi_dsi_d
+ {
+ 	struct j10_panel *ctx = mipi_dsi_get_drvdata(dsi);
+ 
++	mtk_drm_set_frame_hook(NULL, NULL);
++	cancel_delayed_work_sync(&ctx->hbm_sync_work);
+ 	mipi_dsi_detach(dsi);
+ 	drm_bridge_remove(&ctx->bridge);
+ }

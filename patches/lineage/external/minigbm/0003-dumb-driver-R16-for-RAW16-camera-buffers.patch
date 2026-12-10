@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 00:35:00 +0100
+Subject: [PATCH] dumb driver: R16 for RAW16 camera buffers
+
+The allocator refused HAL_PIXEL_FORMAT_RAW16 ("Unsupported combination ...
+DRM_FOURCC_R16"): no RAW stream for the camera service, no DNGs. (mediatek-
+drm runs on the dumb driver here; mediatek.c is for the MT81xx boards.)
+---
+diff --git a/dumb_driver.c b/dumb_driver.c
+--- a/dumb_driver.c	2026-11-18 00:37:40.499107534 +0100
++++ b/dumb_driver.c	2026-11-18 00:37:40.507746018 +0100
+@@ -41,6 +41,11 @@
+ 	drv_add_combinations(drv, texture_only_formats, ARRAY_SIZE(texture_only_formats),
+ 			     &LINEAR_METADATA, BO_USE_TEXTURE_MASK);
+ 
++	/* RAW16 (camera raw frames for DNGs): written and read by the CPU only */
++	drv_add_combination(drv, DRM_FORMAT_R16, &LINEAR_METADATA,
++			    BO_USE_SW_MASK | BO_USE_LINEAR | BO_USE_CAMERA_READ |
++				BO_USE_CAMERA_WRITE);
++
+ 	drv_modify_combination(drv, DRM_FORMAT_R8, &LINEAR_METADATA,
+ 			       BO_USE_HW_VIDEO_ENCODER | BO_USE_HW_VIDEO_DECODER |
+ 				   BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE |

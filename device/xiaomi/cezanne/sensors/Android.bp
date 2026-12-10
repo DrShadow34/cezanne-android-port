@@ -1,0 +1,45 @@
+// AIDL sensors HAL on the SCP sensor hub (/dev/hf_manager) and the tool that
+// sends the hub its factory calibration
+cc_binary {
+    name: "android.hardware.sensors-service.cezanne",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.sensors-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.sensors-service.cezanne.xml"],
+    srcs: [
+        "Sensors.cpp",
+        "service.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libfmq",
+        "liblog",
+        "libnativewindow",
+        "libpower",
+        "libutils",
+    ],
+    static_libs: [
+        "libaidlcommonsupport",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.sensors-V3-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wthread-safety",
+    ],
+}
+
+cc_binary {
+    name: "cezanne-sensor-cal",
+    vendor: true,
+    srcs: ["cezanne-sensor-cal.c"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

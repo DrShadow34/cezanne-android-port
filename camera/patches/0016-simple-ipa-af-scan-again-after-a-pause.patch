@@ -1,0 +1,105 @@
+simple ipa: af: a continuous autofocus scans again after a pause
+
+A stream in the same sensor mode kept the focus of the one before: right
+for a still capture or a recording that follows the viewfinder, wrong for
+a camera opened again minutes later in front of something else, which
+was reported focused where the last picture had been sharp and stayed
+there until the scene changed enough for a probe. More than 1.5 s
+without a frame, and a continuous autofocus starts with a scan as on the
+first stream. The kept focus is restored before the algorithms'
+configure(), so the scan's first lens position is not overwritten.
+---
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -27,6 +27,7 @@
+ #include "af.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <sstream>
+ 
+@@ -78,6 +79,13 @@
+ /* first scan after start: let the AGC converge */
+ constexpr unsigned int kStartupFrames = 20;
+ /*
++ * A stream in the same sensor mode keeps the focus of the one before (a
++ * still capture's, a recording's after the viewfinder's).  After a pause
++ * this long the camera was put away and looks at something else now: a
++ * continuous autofocus starts with a scan, as on the first stream.
++ */
++constexpr std::chrono::milliseconds kKeepFocusFor(1500);
++/*
+  * The AGC raising the gain during a scan raises the noise in the sharpness
+  * measure: a dim macro scan climbed with the gain (9.8x -> 16x) to the far
+  * end past the real peak, and the gain followed the lens (the magnified
+@@ -156,7 +164,9 @@
+ 	changedFrames_ = 0;
+ 
+ 	/* Same sensor mode (e.g. a still capture): keep the focus and mode */
+-	if (context.configuration.keepState) {
++	if (context.configuration.keepState &&
++	    (mode_ != controls::AfModeContinuous ||
++	     std::chrono::steady_clock::now() - lastProcess_ < kKeepFocusFor)) {
+ 		meterTiles();
+ 		/* frame numbers restart with the new session */
+ 		measureFrame_ = kSettleFramesLong;
+@@ -171,6 +181,7 @@
+ 
+ 	context.activeState.af.position = context.lens.def;
+ 	context.activeState.af.dirty = true;
++	context.activeState.af.holdAgc = false;
+ 	startScan(context);
+ 	measureFrame_ = kStartupFrames;
+ 
+@@ -499,6 +510,8 @@
+ 	const uint32_t frame = sensorFrame / divisor_;
+ 	const bool tick = sensorFrame % divisor_ == 0;
+ 
++	lastProcess_ = std::chrono::steady_clock::now();
++
+ 	/* a scan started from a request: let the first lens move settle */
+ 	if (measureFrame_ == 0 && (phase_ == Phase::Coarse || phase_ == Phase::Fine))
+ 		measureFrame_ = frame + kSettleFramesLong;
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <chrono>
+ #include <utility>
+ #include <vector>
+ 
+@@ -69,6 +70,7 @@
+ 
+ 	Phase phase_ = Phase::Idle;
+ 	int32_t target_ = 0;
++	std::chrono::steady_clock::time_point lastProcess_;	/* the last frame seen */
+ 	uint32_t measureFrame_ = 0;	/* first frame taken with the lens settled */
+ 	/* the sensor's frame rate over 30: frames are counted at 30 a second */
+ 	unsigned int divisor_ = 1;
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -287,6 +287,12 @@
+ 		context_.configuration.agc.againMinStep = 1.0;
+ 	}
+ 
++	/* the focus: the autofocus keeps it, or starts again (its configure()) */
++	if (keepState) {
++		context_.activeState.af = previous.af;
++		context_.activeState.af.dirty = true;
++	}
++
+ 	for (const auto &algo : algorithms()) {
+ 		int ret = algo->configure(context_, configInfo);
+ 		if (ret)
+@@ -297,8 +303,6 @@
+ 		context_.activeState.agc = previous.agc;
+ 		context_.activeState.blc = previous.blc;
+ 		context_.activeState.awb = previous.awb;
+-		context_.activeState.af = previous.af;
+-		context_.activeState.af.dirty = true;
+ 	}
+ 
+ 	LOG(IPASoft, Info)

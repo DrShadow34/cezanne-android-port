@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Device settings</string>
+    <string name="popup_title">Pop-up camera</string>
+    <string name="popup_summary">Lights and screen effect</string>
+
+    <string name="lights_category">Lights</string>
+    <string name="lights_title">Lights beside the camera</string>
+    <string name="lights_summary">Light up while the front camera is out</string>
+    <string name="style_title">Animation</string>
+    <string name="color_title">Colour</string>
+    <string name="color_summary_rainbow">Rainbow uses every colour</string>
+
+    <string name="screen_category">Screen</string>
+    <string name="screen_title">Screen effect</string>
+    <string name="preview_title">Preview</string>
+    <string name="preview_summary">Show the screen effect now</string>
+
+    <string-array name="style_entries">
+        <item>Steady</item>
+        <item>Breathing</item>
+        <item>Rainbow</item>
+        <item>Wave</item>
+    </string-array>
+    <string-array name="style_values" translatable="false">
+        <item>fade</item>
+        <item>breathing</item>
+        <item>rainbow</item>
+        <item>wave</item>
+    </string-array>
+
+    <string-array name="color_entries">
+        <item>Sky blue</item>
+        <item>Blue</item>
+        <item>Cyan</item>
+        <item>Green</item>
+        <item>Yellow</item>
+        <item>Orange</item>
+        <item>Red</item>
+        <item>Pink</item>
+        <item>Purple</item>
+        <item>White</item>
+    </string-array>
+    <string-array name="color_values" translatable="false">
+        <item>00A0FF</item>
+        <item>0030FF</item>
+        <item>00FFD0</item>
+        <item>00FF20</item>
+        <item>FFD000</item>
+        <item>FF6000</item>
+        <item>FF0000</item>
+        <item>FF0090</item>
+        <item>9000FF</item>
+        <item>FFFFFF</item>
+    </string-array>
+
+    <string-array name="screen_entries">
+        <item>Off</item>
+        <item>Glow</item>
+        <item>Ripples</item>
+    </string-array>
+    <string-array name="screen_values" translatable="false">
+        <item>off</item>
+        <item>glow</item>
+        <item>ripples</item>
+    </string-array>
+
+    <string name="display_title">Screen colours</string>
+    <string name="display_summary">Colour scheme, DC dimming</string>
+    <string name="color_mode_title">Colour scheme</string>
+    <string-array name="color_mode_entries">
+        <item>Vivid (the panel\'s default)</item>
+        <item>Wide gamut, neutral white (P3 D65)</item>
+        <item>Standard (sRGB)</item>
+        <item>Saturated (the panel\'s full gamut)</item>
+    </string-array>
+    <string-array name="color_mode_values" translatable="false">
+        <item>p3</item>
+        <item>p3-d65</item>
+        <item>srgb</item>
+        <item>native</item>
+    </string-array>
+    <string name="dc_dimming_title">DC dimming</string>
+    <string name="dc_dimming_summary">Less flicker at low brightness: the pixels are dimmed instead of the panel\'s pulse width. Colours can shift slightly at the lowest levels.</string>
+    <string name="aod_title">Always-on display sleep</string>
+    <string name="aod_summary">Turn the always-on display off while the phone lies untouched</string>
+    <string name="aod_timeout_title">Turn off after</string>
+    <string-array name="aod_timeout_entries">
+        <item>Never (always on)</item>
+        <item>10 seconds</item>
+        <item>30 seconds</item>
+        <item>1 minute</item>
+        <item>2 minutes</item>
+        <item>5 minutes</item>
+        <item>10 minutes</item>
+    </string-array>
+    <string-array name="aod_timeout_values" translatable="false">
+        <item>0</item>
+        <item>10000</item>
+        <item>30000</item>
+        <item>60000</item>
+        <item>120000</item>
+        <item>300000</item>
+        <item>600000</item>
+    </string-array>
+    <string name="aod_timeout_info">With the always-on display on (Settings &gt; Display &gt; Lock screen), it turns off after this long without a touch. A tap on the screen, moving the phone or a new notification shows it again; lifting the phone wakes it to the lock screen.</string>
+    <string name="video_title">Camera video</string>
+    <string name="video_summary">Codec and bitrate of recordings</string>
+    <string name="video_codec_title">Codec</string>
+    <string-array name="video_codec_entries">
+        <item>H.264, HEVC at 4K</item>
+        <item>HEVC (smaller files)</item>
+    </string-array>
+    <string-array name="video_codec_values" translatable="false">
+        <item>auto</item>
+        <item>hevc</item>
+    </string-array>
+    <string name="video_bitrate_title">Bitrate</string>
+    <string-array name="video_bitrate_entries">
+        <item>Low (0.6 x)</item>
+        <item>Standard</item>
+        <item>High (1.5 x)</item>
+    </string-array>
+    <string-array name="video_bitrate_values" translatable="false">
+        <item>low</item>
+        <item>normal</item>
+        <item>high</item>
+    </string-array>
+    <string name="video_note">The camera app restarts when a setting changes. 4K is always recorded as HEVC: H.264 does not reach 60 frames a second there.</string>
+</resources>

@@ -1,0 +1,69 @@
+simple ipa: af: the fine scan's peak between its samples
+
+The fine scan took its sharpest sample, a quarter of a dioptre apart on
+the IMX682's lens: now and then the neighbour of the right one won, and
+that far off the peak the picture is visibly soft (one stream start in
+eleven). The lens goes to the vertex of the parabola through the best
+sample and its two neighbours.
+---
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -315,6 +315,7 @@
+ 	positions_.clear();
+ 	curves_.clear();
+ 	voters_.clear();
++	fine_.clear();
+ 	remeasure_ = true;
+ 	recent_.clear();
+ 	target_ = min_;
+@@ -379,6 +380,7 @@
+ 		drops_++;
+ 	}
+ 	lastValue_ = value;
++	fine_.emplace_back(target_, value);
+ 
+ 	int32_t fineStep = std::max<int32_t>(step_ / kFineDivider, 1);
+ 	if (target_ < fineEnd_ && drops_ < kDropSteps) {
+@@ -386,6 +388,24 @@
+ 		return;
+ 	}
+ 
++	/*
++	 * The peak lies between the samples: the vertex of the parabola through
++	 * the best one and its neighbours.  A fine step is a quarter of a
++	 * dioptre on the IMX682's lens, and that far off the peak shows.
++	 */
++	for (unsigned int k = 1; k + 1 < fine_.size(); k++) {
++		if (fine_[k].first != bestPos_)
++			continue;
++		const double l = fine_[k - 1].second, m = fine_[k].second, r = fine_[k + 1].second;
++		const double curve = l - 2.0 * m + r;
++		if (curve < 0.0) {
++			const double step = (fine_[k + 1].first - fine_[k - 1].first) / 2.0;
++			bestPos_ += static_cast<int32_t>(std::lround(
++				std::clamp(0.5 * (l - r) / curve, -0.5, 0.5) * step));
++		}
++		break;
++	}
++
+ 	phase_ = Phase::Focused;
+ 	/* reference: measured once the lens is back at the peak */
+ 	focusedValue_ = 0.0;
+@@ -495,6 +515,7 @@
+ 	bestPos_ = centre;
+ 	minValue_ = 0.0;
+ 	drops_ = 0;
++	fine_.clear();
+ 	fineEnd_ = std::min(centre + step_ / 2, max_);
+ 	moveTo(context, std::max(centre - step_ / 2, min_), frame);
+ 	LOG(IPASoftAf, Debug) << "Picked " << centre << " (" << voters_.size() << " tiles)";
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -93,6 +93,7 @@
+ 
+ 	double focusedValue_ = 0.0;	/* continuous mode: reference after a scan */
+ 	unsigned int changedFrames_ = 0;
++	std::vector<std::pair<int32_t, double>> fine_;	/* the fine scan: position, value */
+ 	std::vector<double> recent_;	/* the last values: is the picture still? */
+ 	unsigned int probeStage_ = 0, probeSteps_ = 0;
+ 	int32_t probeCentre_ = 0, probeDir_ = 0;

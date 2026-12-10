@@ -1,0 +1,44 @@
+# What the platform's (enforced) domains need on this device.
+
+# Shared memory is memfd only on this kernel (no ashmem; policycap
+# memfd_class, patch to system/sepolicy): a buffer made in one domain is
+# used in whichever domain it is passed to (camera, audio, codecs, apps)
+allow domain domain:memfd_file { read write getattr map };
+
+# firmware and modules requested by drivers come from /vendor
+allow kernel vendor_file:file r_file_perms;
+allow kernel vendor_file:system { firmware_load module_load };
+# the out-of-tree MediaTek drivers create and open device nodes from kernel
+# threads (connsys, ccci)
+allow kernel device:dir rw_dir_perms;
+allow kernel device:chr_file { create setattr getattr unlink };
+
+# the panel's own settings (CezanneParts: colour scheme, DC dimming, idle
+# refresh) and the pop-up camera's properties
+allow system_app sysfs_cezanne_panel:dir search;
+allow system_app sysfs_cezanne_panel:file rw_file_perms;
+get_prop(domain, vendor_cezanne_prop)
+# (CezanneParts' own choices are persist.cezanne.*, cezanne_settings_prop of
+# the system_ext policy: a core domain may not set a vendor property. The
+# mapper's service lookup is there too.)
+get_prop(vendor_init, cezanne_settings_prop)
+get_prop(hal_light_default, cezanne_settings_prop)
+
+# ---- what a permissive boot showed the enforced domains doing (2026-11-17)
+
+# software gatekeeper: its shared secret instance, used by keystore
+# (a type of its own: hal_sharedsecret_service is KeyMint's to add)
+type cezanne_gatekeeper_sharedsecret_service, hal_service_type, service_manager_type;
+allow hal_gatekeeper_default cezanne_gatekeeper_sharedsecret_service:service_manager { add find };
+allow keystore cezanne_gatekeeper_sharedsecret_service:service_manager find;
+binder_call(keystore, hal_gatekeeper_default)
+binder_call(hal_gatekeeper_default, keystore)
+
+# software KeyMint reads the serial number
+get_prop(hal_keymint_default, serialno_prop)
+
+# LineageOS charging control and LiveDisplay on the gauge's / the panel's sysfs
+allow hal_lineage_health_default sysfs_batteryinfo:dir search;
+allow hal_lineage_health_default sysfs_batteryinfo:file rw_file_perms;
+allow hal_lineage_livedisplay_sysfs sysfs_cezanne_panel:dir search;
+allow hal_lineage_livedisplay_sysfs sysfs_cezanne_panel:file rw_file_perms;

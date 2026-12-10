@@ -1,0 +1,14 @@
+// The app-facing API of the APU networks: org.cezanne.ai.IAiService (served
+// by the CezanneAi system app) and the CezanneAi client class. Public SDK
+// only: apps and the camera extensions library link it.
+java_library {
+    name: "cezanne-ai-sdk",
+    srcs: [
+        "aidl/org/cezanne/ai/*.aidl",
+        "src/**/*.java",
+    ],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
+    sdk_version: "current",
+}

@@ -1,0 +1,15 @@
+# gen4m's power / mode control node (/dev/wmtWifi)
+type cezanne_wifi_device, dev_type;
+# Goodix's fingerprint node, /dev/i2c-1 (the charger script's raw access to
+# the MT6360), the UFS host's bsg node (RPMB for the TEE), rfkill, and what
+# our scripts keep under /dev (cezanne-charger/, cezanne-wifi-nvram, the
+# thermal zone links)
+type cezanne_fp_device, dev_type;
+type cezanne_i2c_device, dev_type;
+type cezanne_rpmb_device, dev_type;
+type cezanne_rfkill_device, dev_type;
+type cezanne_state_device, dev_type;
+# the firmware partitions the scripts mount read-only (nvdata, nvcfg,
+# persist, protect)
+type cezanne_firmware_block_device, dev_type;
+type cezanne_apu_device, dev_type;

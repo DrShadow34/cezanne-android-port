@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 18:50:00 +0100
+Subject: [PATCH] audio: bluetooth module with the HFP (SCO) ports
+
+The bluetooth module's built-in configuration has the A2DP, hearing aid
+and LE audio ports only, while its streams know the HFP software datapath
+sessions of the Bluetooth audio HAL (DevicePortProxy: BT_SCO devices,
+PCM resampled to a 32 kHz mix port). Without SCO device ports the
+framework has no Bluetooth device for calls: startBluetoothSco() fails
+("no active device while connecting") and no SCO link is made.
+
+Device ports "BT SCO Out" / "BT SCO Headset" / "BT SCO Car Kit" and "BT SCO
+Headset Mic", mix ports "hfp output" (PCM 16 bit, stereo: the proxy asks
+for that) / "hfp input" (mono), 32000, and their routes. With them IModule.getBluetooth() is there too.
+
+An HFP stream no longer follows the SCO configuration's isEnabled: with
+the SCO link managed by audio the framework never sends BT_SCO=on, and
+the first other parameter (bt_wbs as the link comes up) disabled the
+stream.
+---
+diff --git a/audio/aidl/default/Configuration.cpp b/audio/aidl/default/Configuration.cpp
+index 30c528c..fd71d1c 100644
+--- a/audio/aidl/default/Configuration.cpp
++++ b/audio/aidl/default/Configuration.cpp
+@@ -608,8 +608,15 @@ std::unique_ptr<Configuration> getStubConfiguration() {
+ //    - no profiles specified
+ //  * "BLE Headset In", IN_HEADSET, CONNECTION_BT_LE
+ //    - no profiles specified
++//  * "BT SCO Out", OUT_DEVICE, "BT SCO Headset", OUT_HEADSET, "BT SCO Car Kit",
++//    OUT_CARKIT, "BT SCO Headset Mic", IN_HEADSET, all CONNECTION_BT_SCO
++//    - no profiles specified
+ //
+ // Mix ports:
++//  * "hfp output", "hfp input", 1 max open, 1 max active stream
++//    - profile PCM 16-bit; STEREO (output, the proxy's choice) / MONO (input);
++//      32000 (the HFP software datapath's session at 8 or 16 kHz is resampled
++//      to that by its proxy)
+ //  * "a2dp output", 1 max open, 1 max active stream
+ //    - no profiles specified
+ //  * "hearing aid output", 1 max open, 1 max active stream
+@@ -626,6 +633,8 @@ std::unique_ptr<Configuration> getStubConfiguration() {
+ //  "hearing aid output" -> "BT Hearing Aid Out"
+ //  "le audio output" -> "BLE Headset Out"
+ //  "BLE Headset In" -> "le audio input"
++//  "hfp output" -> "BT SCO Out", "BT SCO Headset", "BT SCO Car Kit"
++//  "BT SCO Headset Mic" -> "hfp input"
+ //
+ // Profiles for device port connected state (when simulating connections):
+ //  * "BT A2DP Out", "BT A2DP Headphones", "BT A2DP Speaker":
+@@ -644,6 +653,10 @@ std::unique_ptr<Configuration> getBluetoothConfiguration() {
+                 PcmType::INT_16_BIT, {AudioChannelLayout::LAYOUT_STEREO}, {16000, 24000})};
+         const std::vector<AudioProfile> leAudioProfiles = {createProfile(
+                 PcmType::INT_16_BIT, {AudioChannelLayout::LAYOUT_STEREO}, {44100, 48000})};
++        const std::vector<AudioProfile> scoOutAudioProfiles = {createProfile(
++                PcmType::INT_16_BIT, {AudioChannelLayout::LAYOUT_STEREO}, {32000})};
++        const std::vector<AudioProfile> scoInAudioProfiles = {createProfile(
++                PcmType::INT_16_BIT, {AudioChannelLayout::LAYOUT_MONO}, {32000})};
+         Configuration c;
+ 
+         // Device ports
+@@ -697,7 +710,46 @@ std::unique_ptr<Configuration> getBluetoothConfiguration() {
+         c.ports.push_back(btLeInHeadset);
+         c.connectedProfiles[btLeInHeadset.id] = leAudioProfiles;
+ 
++        // HFP (SCO), software datapath: the BT stack codes, PCM goes through its HFP sessions
++        AudioPort btScoOutDevice =
++                createPort(c.nextPortId++, "BT SCO Out", 0, false,
++                           createDeviceExt(AudioDeviceType::OUT_DEVICE, 0,
++                                           AudioDeviceDescription::CONNECTION_BT_SCO));
++        c.ports.push_back(btScoOutDevice);
++        c.connectedProfiles[btScoOutDevice.id] = scoOutAudioProfiles;
++
++        AudioPort btScoOutHeadset =
++                createPort(c.nextPortId++, "BT SCO Headset", 0, false,
++                           createDeviceExt(AudioDeviceType::OUT_HEADSET, 0,
++                                           AudioDeviceDescription::CONNECTION_BT_SCO));
++        c.ports.push_back(btScoOutHeadset);
++        c.connectedProfiles[btScoOutHeadset.id] = scoOutAudioProfiles;
++
++        AudioPort btScoOutCarKit =
++                createPort(c.nextPortId++, "BT SCO Car Kit", 0, false,
++                           createDeviceExt(AudioDeviceType::OUT_CARKIT, 0,
++                                           AudioDeviceDescription::CONNECTION_BT_SCO));
++        c.ports.push_back(btScoOutCarKit);
++        c.connectedProfiles[btScoOutCarKit.id] = scoOutAudioProfiles;
++
++        AudioPort btScoInHeadset =
++                createPort(c.nextPortId++, "BT SCO Headset Mic", 0, true,
++                           createDeviceExt(AudioDeviceType::IN_HEADSET, 0,
++                                           AudioDeviceDescription::CONNECTION_BT_SCO));
++        c.ports.push_back(btScoInHeadset);
++        c.connectedProfiles[btScoInHeadset.id] = scoInAudioProfiles;
++
+         // Mix ports
++        AudioPort btScoOutMix =
++                createPort(c.nextPortId++, "hfp output", 0, false, createPortMixExt(1, 1));
++        btScoOutMix.profiles = scoOutAudioProfiles;
++        c.ports.push_back(btScoOutMix);
++
++        AudioPort btScoInMix =
++                createPort(c.nextPortId++, "hfp input", 0, true, createPortMixExt(1, 1));
++        btScoInMix.profiles = scoInAudioProfiles;
++        c.ports.push_back(btScoInMix);
++
+         AudioPort btOutMix =
+                 createPort(c.nextPortId++, "a2dp output", 0, false, createPortMixExt(1, 1));
+         c.ports.push_back(btOutMix);
+@@ -721,6 +773,10 @@ std::unique_ptr<Configuration> getBluetoothConfiguration() {
+         c.routes.push_back(createRoute({btHearingOutMix}, btOutHearingAid));
+         c.routes.push_back(createRoute({btLeOutMix}, btLeOutHeadset));
+         c.routes.push_back(createRoute({btLeInHeadset}, btLeInMix));
++        c.routes.push_back(createRoute({btScoOutMix}, btScoOutDevice));
++        c.routes.push_back(createRoute({btScoOutMix}, btScoOutHeadset));
++        c.routes.push_back(createRoute({btScoOutMix}, btScoOutCarKit));
++        c.routes.push_back(createRoute({btScoInHeadset}, btScoInMix));
+ 
+         return c;
+     }();
+diff --git a/audio/aidl/default/bluetooth/StreamBluetooth.cpp b/audio/aidl/default/bluetooth/StreamBluetooth.cpp
+index 782c51c..96d45fb 100644
+--- a/audio/aidl/default/bluetooth/StreamBluetooth.cpp
++++ b/audio/aidl/default/bluetooth/StreamBluetooth.cpp
+@@ -296,22 +296,19 @@ ndk::ScopedAStatus StreamBluetooth::bluetoothParametersUpdated() {
+     bool hasLeParam, enableLe;
+     auto btLe = mBluetoothLe.lock();
+     hasLeParam = btLe != nullptr && btLe->isEnabled(&enableLe).isOk();
+-    bool hasScoParam;
+-    Bluetooth::ScoConfig scoConfig;
+-    auto btHfp = mBluetoothHfp.lock();
+-    hasScoParam = btHfp != nullptr && btHfp->setScoConfig({}, &scoConfig).isOk();
++    // An HFP stream is not switched by the SCO configuration: with the SCO link managed
++    // by audio (bluetooth.sco.managed_by_audio) the framework never sends BT_SCO=on, the
++    // stream itself starts the link, and any other parameter (bt_wbs, bt_headset_nrec as
++    // the link comes up) would turn the stream off for good.
+     std::lock_guard guard(mLock);
+     if (mBtDeviceProxy != nullptr) {
+         if ((hasA2dpParam && mBtDeviceProxy->isA2dp() && !applyParam(mBtDeviceProxy, enableA2dp)) ||
+-            (hasLeParam && mBtDeviceProxy->isLeAudio() && !applyParam(mBtDeviceProxy, enableLe)) ||
+-            (hasScoParam && mBtDeviceProxy->isHfp() &&
+-             !applyParam(mBtDeviceProxy, scoConfig.isEnabled.value().value))) {
++            (hasLeParam && mBtDeviceProxy->isLeAudio() && !applyParam(mBtDeviceProxy, enableLe))) {
+             LOG(DEBUG) << __func__ << ": applyParam failed";
+             return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+         }
+         mEnabled = (mBtDeviceProxy->isA2dp() && enableA2dp) ||
+-                   (mBtDeviceProxy->isLeAudio() && enableLe) ||
+-                   (mBtDeviceProxy->isHfp() && scoConfig.isEnabled.value().value);
++                   (mBtDeviceProxy->isLeAudio() && enableLe) || mBtDeviceProxy->isHfp();
+         LOG(INFO) << __func__ << ": mEnabled: " << mEnabled;
+     }
+     return ndk::ScopedAStatus::ok();

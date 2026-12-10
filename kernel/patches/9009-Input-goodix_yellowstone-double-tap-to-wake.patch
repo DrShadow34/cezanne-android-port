@@ -1,0 +1,136 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] Input: goodix_yellowstone - double tap to wake
+
+sysfs double_tap_wake: the controller's double tap gesture (vendor driver:
+bit 1 of the enabled gestures, event type 0xcc) next to the fingerprint
+area's in the suspend gesture mode; reported as KEY_WAKEUP.
+
+Android-only (android17-cezanne kernel/patches).
+---
+diff -urp a/drivers/input/touchscreen/goodix_yellowstone.c b/drivers/input/touchscreen/goodix_yellowstone.c
+--- a/drivers/input/touchscreen/goodix_yellowstone.c	2026-11-17 02:25:08.471590332 +0100
++++ b/drivers/input/touchscreen/goodix_yellowstone.c	2026-11-17 02:25:08.477717944 +0100
+@@ -59,10 +59,10 @@
+ #define GOODIX_YS_FP_EVENT	0x08
+ #define GOODIX_YS_CMD_SLEEP	0x05
+ #define GOODIX_YS_CMD_GESTURE	0x08
+-#define GOODIX_YS_GESTURE_FOD	0x06	/* ~(0xf8 | BIT(0)): FOD area only */
+ #define GOODIX_YS_GESTURE_LEN	37
+ #define GOODIX_YS_GESTURE_F	0x46	/* finger on the fingerprint area */
+ #define GOODIX_YS_GESTURE_U	0x55	/* and off it */
++#define GOODIX_YS_GESTURE_DT	0xcc	/* double tap anywhere */
+ #define GOODIX_YS_FOD_HOLD_MS	5000	/* at most, before the reset */
+ #define GOODIX_YS_WAKE_DELAY_MS	500
+ #define GOODIX_YS_BOOT_MS	300
+@@ -78,6 +78,7 @@ struct goodix_ys {
+ 	struct mutex lock;
+ 	enum { GOODIX_YS_ACTIVE, GOODIX_YS_SLEEP, GOODIX_YS_GESTURE } state;
+ 	bool fod_wake;			/* sysfs: gesture mode in suspend */
++	bool dt_wake;			/* sysfs double_tap_wake: KEY_WAKEUP */
+ 	bool fod_down;			/* 'F' reported, 'U' not yet */
+ 	unsigned int fod_count, fod_x, fod_y, fod_overlap;	/* sysfs fod_press */
+ 	unsigned long fod_since;	/* jiffies of the resume with it down */
+@@ -166,6 +167,16 @@ static void goodix_ys_report(struct good
+  * finger's x, y (be16 at [8], [10]) and its overlap with the area at [12].
+  * With ts->lock held.
+  */
++/*
++ * The gesture command's argument (vendor gtp_set_gesture_work()): the
++ * complement of 0xf8 | enabled gestures, bit 0 the fingerprint area, bit 1
++ * double tap.
++ */
++static u8 goodix_ys_gesture_arg(struct goodix_ys *ts)
++{
++	return ~(0xf8 | (ts->fod_wake ? BIT(0) : 0) | (ts->dt_wake ? BIT(1) : 0));
++}
++
+ static void goodix_ys_gesture(struct goodix_ys *ts)
+ {
+ 	u8 *d = ts->buf;
+@@ -175,10 +186,19 @@ static void goodix_ys_gesture(struct goo
+ 	if (!(d[0] & GOODIX_YS_GESTURE_EVENT) ||
+ 	    !goodix_ys_csum_ok(d, GOODIX_YS_HEAD_LEN)) {
+ 		/* not one: the mode again, as the vendor driver */
+-		goodix_ys_command(ts, GOODIX_YS_CMD_GESTURE, GOODIX_YS_GESTURE_FOD);
++		goodix_ys_command(ts, GOODIX_YS_CMD_GESTURE, goodix_ys_gesture_arg(ts));
+ 		goto ack;
+ 	}
+ 	dev_dbg(&ts->client->dev, "gesture %*ph\n", 16, d);
++	if (d[4] == GOODIX_YS_GESTURE_DT && ts->dt_wake) {
++		/* vendor: KEY_WAKEUP, whatever the fingerprint flag says */
++		pm_wakeup_event(&ts->client->dev, 3000);
++		input_report_key(ts->input, KEY_WAKEUP, 1);
++		input_sync(ts->input);
++		input_report_key(ts->input, KEY_WAKEUP, 0);
++		input_sync(ts->input);
++		goto ack;
++	}
+ 	if (!(d[0] & GOODIX_YS_FP_EVENT))
+ 		goto ack;
+ 	if (d[4] == GOODIX_YS_GESTURE_F && !ts->fod_down) {
+@@ -275,7 +295,7 @@ static void goodix_ys_resume_work(struct
+ static int goodix_ys_suspend(struct device *dev)
+ {
+ 	struct goodix_ys *ts = dev_get_drvdata(dev);
+-	int want = ts->fod_wake ? GOODIX_YS_GESTURE : GOODIX_YS_SLEEP;
++	int want = ts->fod_wake || ts->dt_wake ? GOODIX_YS_GESTURE : GOODIX_YS_SLEEP;
+ 	int ret = 0;
+ 
+ 	/*
+@@ -304,7 +324,7 @@ static int goodix_ys_suspend(struct devi
+ 				ret = goodix_ys_command(ts, GOODIX_YS_CMD_SLEEP, 0);
+ 			else
+ 				ret = goodix_ys_command(ts, GOODIX_YS_CMD_GESTURE,
+-							GOODIX_YS_GESTURE_FOD);
++							goodix_ys_gesture_arg(ts));
+ 			ts->state = want;
+ 		}
+ 		if (ret)
+@@ -354,6 +374,31 @@ static ssize_t fod_wake_store(struct dev
+ }
+ static DEVICE_ATTR_RW(fod_wake);
+ 
++/* 1: a double tap wakes the system with KEY_WAKEUP (gesture mode in suspend) */
++static ssize_t double_tap_wake_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", ts->dt_wake);
++}
++
++static ssize_t double_tap_wake_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t len)
++{
++	struct goodix_ys *ts = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++	ts->dt_wake = val;
++	return len;
++}
++static DEVICE_ATTR_RW(double_tap_wake);
++
+ /* presses of the fingerprint area in suspend: count, x, y, overlap of the last */
+ static ssize_t fod_press_show(struct device *dev, struct device_attribute *attr,
+ 			      char *buf)
+@@ -369,6 +414,7 @@ static DEVICE_ATTR_RO(fod_press);
+ static struct attribute *goodix_ys_attrs[] = {
+ 	&dev_attr_fod_wake.attr,
+ 	&dev_attr_fod_press.attr,
++	&dev_attr_double_tap_wake.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(goodix_ys);
+@@ -420,6 +466,7 @@ static int goodix_ys_probe(struct i2c_cl
+ 	ts->input->id.vendor = 0x0416;
+ 	ts->input->id.product = 0x9896;
+ 
++	input_set_capability(ts->input, EV_KEY, KEY_WAKEUP);
+ 	input_set_capability(ts->input, EV_ABS, ABS_MT_POSITION_X);
+ 	input_set_capability(ts->input, EV_ABS, ABS_MT_POSITION_Y);
+ 	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);

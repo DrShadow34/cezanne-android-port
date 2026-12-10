@@ -1,0 +1,62 @@
+simple ipa: agc: the highlight limit stays while the scene does
+
+The exposure that clipped was remembered as a ceiling and forgotten as
+soon as nothing clipped any more, which is what backing off from it
+achieves: before a white wall in daylight the gain climbed into the
+clipping, fell by a fifth and climbed again, a sawtooth every second and
+a half until it happened to stop between the two thresholds. The ceiling
+now goes when nothing clips and the scene's brightness (the MSV above
+its floor per exposure) is a quarter off what it was when the ceiling
+was set.
+---
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -71,9 +71,17 @@
+ static constexpr float kClippedMax = 0.02;
+ static constexpr float kClippedHold = 0.01;
+ static constexpr float kExposureMinMSV = 1.4;
+-/* stay this far below the exposure that clipped; forget it below kClippedGone */
++/*
++ * Stay this far below the exposure that clipped. That limit is forgotten
++ * once nothing clips (kClippedGone) and the scene is another one: its
++ * brightness, the MSV above its floor per exposure, differs by more than
++ * kCeilingScene from what it was when the limit was set. Nothing clipping
++ * alone is what backing off achieves: before a white wall the exposure
++ * climbed into the clipping again and fell back, every second and a half.
++ */
+ static constexpr double kCeilingMargin = 0.93;
+ static constexpr float kClippedGone = 0.001;
++static constexpr double kCeilingScene = 0.25;
+ 
+ /* frames the sensor still delivers with the manual exposure after a return to auto */
+ static constexpr unsigned int kSettleFrames = 3;
+@@ -146,15 +154,18 @@
+ 	double error = target - exposureMSV;
+ 
+ 	const double product = exposure * again;
++	const double scene = std::max(exposureMSV - 1.0, 0.01) / product;
+ 	/* a brighter picture asked for: the highlights may clip */
+ 	if (ev_ > 0.0f) {
+ 		ceiling_ = 0.0;
+ 	} else if (clipped > kClippedMax && exposureMSV > kExposureMinMSV) {
+ 		error = std::min(error, -std::min(clipped / kClippedMax, 2.5));
+ 		ceiling_ = product;
++		ceilingScene_ = scene;
+ 	} else if (clipped > kClippedHold && error > 0) {
+ 		error = 0;
+-	} else if (clipped < kClippedGone) {
++	} else if (clipped < kClippedGone && ceiling_ > 0 &&
++		   std::abs(scene / ceilingScene_ - 1.0) > kCeilingScene) {
+ 		ceiling_ = 0.0;
+ 	}
+ 	if (error > 0 && ceiling_ > 0 && product >= ceiling_ * kCeilingMargin)
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -38,6 +38,7 @@
+ 	 * until clipping is gone.
+ 	 */
+ 	double ceiling_ = 0.0;
++	double ceilingScene_ = 0.0;	/* the scene's brightness when it was set */
+ 
+ 	/*
+ 	 * Manual exposure time / gain (ExposureTimeMode / AnalogueGainMode

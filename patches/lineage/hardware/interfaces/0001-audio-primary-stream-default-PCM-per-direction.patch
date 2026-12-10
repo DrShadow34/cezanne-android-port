@@ -1,0 +1,75 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 13:50:00 +0100
+Subject: [PATCH] audio: primary stream default PCM per direction
+
+StreamPrimary takes the ALSA card / device from a "CARD_<n>_DEV_<m>"
+device address and otherwise falls back to card 0 device 0 for both
+directions. The XML converter always gives built-in microphones the
+address "bottom" / "back", so a capture stream can never select its PCM:
+on the Redmi K30 Ultra (mt8192_mt6359) it opened device 0, a playback-only
+PCM, and failed. Without an address the stream now uses
+ro.vendor.audio.primary.card and ro.vendor.audio.primary.out_device /
+in_device (default: the old card 0 device 0).
+
+---
+diff --git a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
+index 87dcc3b..5599cc9 100644
+--- a/audio/aidl/default/include/core-impl/StreamPrimary.h
++++ b/audio/aidl/default/include/core-impl/StreamPrimary.h
+@@ -64,6 +64,7 @@ class StreamPrimary : public StreamAlsaMonoPipe {
+             primary::PrimaryMixer::kInvalidAlsaCard, primary::PrimaryMixer::kInvalidAlsaDevice};
+ 
+     static AlsaDeviceId getCardAndDeviceId(
++            bool isInput,
+             const std::vector<::aidl::android::media::audio::common::AudioDevice>& devices);
+     static bool useStubStream(bool isInput,
+                               const ::aidl::android::media::audio::common::AudioDevice& device);
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index ac0d302..2c4e1de 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -36,6 +36,7 @@ using aidl::android::media::audio::common::AudioDeviceType;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
+ using aidl::android::media::audio::common::MicrophoneInfo;
+ using android::base::GetBoolProperty;
++using android::base::GetIntProperty;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
+@@ -151,7 +152,7 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+     {
+         const bool useStubDriver = devices.empty() || useStubStream(mIsInput, devices[0]);
+         std::lock_guard l(mLock);
+-        mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
++        mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(mIsInput, devices);
+     }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+@@ -176,9 +177,16 @@ bool StreamPrimary::isStubStream() {
+ 
+ // static
+ StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
+-        const std::vector<AudioDevice>& devices) {
++        bool isInput, const std::vector<AudioDevice>& devices) {
++    // Without a "CARD_<n>_DEV_<m>" address (built-in microphones always get
++    // "bottom" / "back" from the configuration) use the vendor's defaults.
++    const AlsaDeviceId defaultId{
++            GetIntProperty("ro.vendor.audio.primary.card", kDefaultCardAndDeviceId.first),
++            GetIntProperty(isInput ? "ro.vendor.audio.primary.in_device"
++                                   : "ro.vendor.audio.primary.out_device",
++                           kDefaultCardAndDeviceId.second)};
+     if (devices.empty() || devices[0].address.getTag() != AudioDeviceAddress::id) {
+-        return kDefaultCardAndDeviceId;
++        return defaultId;
+     }
+     std::string deviceAddress = devices[0].address.get<AudioDeviceAddress::id>();
+     AlsaDeviceId cardAndDeviceId;
+@@ -186,7 +194,7 @@ StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
+         suffixPos == std::string::npos ||
+         sscanf(deviceAddress.c_str() + suffixPos, "CARD_%d_DEV_%d", &cardAndDeviceId.first,
+                &cardAndDeviceId.second) != 2) {
+-        return kDefaultCardAndDeviceId;
++        return defaultId;
+     }
+     LOG(DEBUG) << __func__ << ": parsed with card id " << cardAndDeviceId.first << ", device id "
+                << cardAndDeviceId.second;

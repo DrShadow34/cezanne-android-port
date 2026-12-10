@@ -1,0 +1,41 @@
+// Radio HAL: IRadio* V5 over the MT6885 modem's AT port (/dev/wwan0at0 of
+// cezanne_ccci, after cezanne-modemd's MD boot). generated/ = base classes
+// answering every request "not supported" (gen-bases.py)
+cc_binary {
+    name: "android.hardware.radio-service.cezanne",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.radio-service.cezanne.rc"],
+    vintf_fragments: ["android.hardware.radio-service.cezanne.xml"],
+    srcs: [
+        "AtChannel.cpp",
+        "Ims.cpp",
+        "Modem.cpp",
+        "RadioConfigModem.cpp",
+        "RadioData.cpp",
+        "RadioMessaging.cpp",
+        "RadioNetwork.cpp",
+        "RadioSim.cpp",
+        "RadioVoice.cpp",
+        "service.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.radio-V5-ndk",
+        "android.hardware.radio.config-V5-ndk",
+        "android.hardware.radio.data-V5-ndk",
+        "android.hardware.radio.messaging-V5-ndk",
+        "android.hardware.radio.modem-V5-ndk",
+        "android.hardware.radio.network-V5-ndk",
+        "android.hardware.radio.sim-V5-ndk",
+        "android.hardware.radio.voice-V5-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-deprecated-declarations",
+    ],
+}

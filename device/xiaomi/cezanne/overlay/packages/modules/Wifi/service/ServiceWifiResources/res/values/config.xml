@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wi-Fi verbose logging only when switched on in the developer options: the default
+         (1: always on userdebug builds) puts debug lines under every network in the
+         Wi-Fi list -->
+    <integer name="config_wifiVerboseLoggingAlwaysOnLevel">0</integer>
+</resources>

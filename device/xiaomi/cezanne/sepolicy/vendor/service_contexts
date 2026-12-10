@@ -1,0 +1,6 @@
+vendor.cezanne.ai.IAi/default            u:object_r:cezanne_ai_service:s0
+vendor.nxp.nxpnfc_aidl.INxpNfc/default   u:object_r:hal_nfc_service:s0
+# minigbm's stable-C mapper (apps look its declaration up before loading it)
+mapper/minigbm                           u:object_r:hal_graphics_mapper_service:s0
+# the non-secure gatekeeper's shared secret instance
+android.hardware.security.sharedsecret.ISharedSecret/gatekeeper   u:object_r:cezanne_gatekeeper_sharedsecret_service:s0

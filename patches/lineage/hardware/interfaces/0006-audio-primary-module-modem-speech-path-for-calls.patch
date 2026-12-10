@@ -1,0 +1,914 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 22:30:00 +0100
+Subject: [PATCH] audio: primary module modem speech path for calls
+
+A voice call on a modem whose speech PCM is wired to the codec /
+amplifiers (MediaTek: the AFE's PCM 2) arrives as device to device
+patches: Telephony Rx -> the call's output device, its input device ->
+Telephony Tx. They move no data through the HAL, so nothing was switched.
+
+Module gets a vendor hook, onAudioPatchChanged (after a patch is set,
+and with empty endpoints after a reset). setAudioPatch no longer sizes a
+stream buffer for a device to device patch: the framework leaves its
+device port configs unspecified (format DEFAULT), so every hardware
+bridge failed with EX_ILLEGAL_STATE. ModulePrimary follows the two
+telephony patches and drives primary/Speech: with
+ro.vendor.audio.primary.speech_dev set (MediaTek CCCI, /dev/ccci_aud)
+it switches the modem's speech on (SPH_ON with sph_info, 0 dB gains,
+mutes off, no enhancement) after applying PrimaryRouting's voice paths
+("voice-<device path>", output and input) and starting the hostless PCM
+ro.vendor.audio.primary.speech_pcm that powers the route, and off again
+when the Rx patch goes. The mic mute is the modem's uplink mute, the
+telecom config's voice volume its downlink gain (0.25 dB, -40..+6 dB).
+
+PrimaryRouting moves to its own header; voice paths sit on top of the
+streams' paths, which are applied again when the voice ones change.
+
+---
+diff --git a/audio/aidl/default/Android.bp b/audio/aidl/default/Android.bp
+index c494fce..3a294e3 100644
+--- a/audio/aidl/default/Android.bp
++++ b/audio/aidl/default/Android.bp
+@@ -77,6 +77,7 @@ cc_library {
+         "bluetooth/StreamBluetooth.cpp",
+         "deprecated/StreamSwitcher.cpp",
+         "primary/PrimaryMixer.cpp",
++        "primary/Speech.cpp",
+         "primary/StreamPrimary.cpp",
+         "r_submix/ModuleRemoteSubmix.cpp",
+         "r_submix/SubmixRoute.cpp",
+diff --git a/audio/aidl/default/Module.cpp b/audio/aidl/default/Module.cpp
+index 6f37f0b..2653e6a 100644
+--- a/audio/aidl/default/Module.cpp
++++ b/audio/aidl/default/Module.cpp
+@@ -1179,24 +1179,32 @@ ndk::ScopedAStatus Module::setAudioPatch(const AudioPatch& in_requested, AudioPa
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+         }
+     }
+-    // Find the highest sample rate among mix port configs.
+-    std::map<int32_t, AudioPortConfig*> sampleRates;
+-    std::vector<AudioPortConfig*>& mixPortConfigs =
+-            sources[0]->ext.getTag() == AudioPortExt::mix ? sources : sinks;
+-    for (auto mix : mixPortConfigs) {
+-        sampleRates.emplace(mix->sampleRate.value().value, mix);
+-    }
+     *_aidl_return = in_requested;
+-    auto maxSampleRateIt = std::max_element(sampleRates.begin(), sampleRates.end());
+-    const int32_t latencyMs = getNominalLatencyMs(*(maxSampleRateIt->second));
+-    if (!calculateBufferSizeFrames(
+-                 maxSampleRateIt->second->format.value(), maxSampleRateIt->second->flags.value(),
+-                 latencyMs, maxSampleRateIt->first, &_aidl_return->minimumStreamBufferSizeFrames)
+-                 .isOk()) {
+-        if (patchesBackup.has_value()) {
+-            mPatches = std::move(*patchesBackup);
++    // A device to device patch (a hardware bridge, e.g. a modem's voice path) has no stream, so
++    // no buffer to size; its device port configs are not fully specified by the framework.
++    const bool hwBridge = sources[0]->ext.getTag() != AudioPortExt::mix &&
++                          sinks[0]->ext.getTag() != AudioPortExt::mix;
++    int32_t latencyMs = 0;
++    if (!hwBridge) {
++        // Find the highest sample rate among mix port configs.
++        std::map<int32_t, AudioPortConfig*> sampleRates;
++        std::vector<AudioPortConfig*>& mixPortConfigs =
++                sources[0]->ext.getTag() == AudioPortExt::mix ? sources : sinks;
++        for (auto mix : mixPortConfigs) {
++            sampleRates.emplace(mix->sampleRate.value().value, mix);
++        }
++        auto maxSampleRateIt = std::max_element(sampleRates.begin(), sampleRates.end());
++        latencyMs = getNominalLatencyMs(*(maxSampleRateIt->second));
++        if (!calculateBufferSizeFrames(maxSampleRateIt->second->format.value(),
++                                       maxSampleRateIt->second->flags.value(), latencyMs,
++                                       maxSampleRateIt->first,
++                                       &_aidl_return->minimumStreamBufferSizeFrames)
++                     .isOk()) {
++            if (patchesBackup.has_value()) {
++                mPatches = std::move(*patchesBackup);
++            }
++            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+         }
+-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+     }
+     _aidl_return->latenciesMs.clear();
+     _aidl_return->latenciesMs.insert(_aidl_return->latenciesMs.end(),
+@@ -1223,6 +1231,7 @@ ndk::ScopedAStatus Module::setAudioPatch(const AudioPatch& in_requested, AudioPa
+ 
+     LOG(DEBUG) << __func__ << ": " << mType << ": " << (oldPatch.id == 0 ? "created" : "updated")
+                << " patch " << _aidl_return->toString();
++    onAudioPatchChanged(_aidl_return->id, sources, sinks);
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -1469,6 +1478,7 @@ ndk::ScopedAStatus Module::resetAudioPatch(int32_t in_patchId) {
+         }
+         patches.erase(patchIt);
+         LOG(DEBUG) << __func__ << ": " << mType << ": erased patch " << in_patchId;
++        onAudioPatchChanged(in_patchId, {}, {});
+         return ndk::ScopedAStatus::ok();
+     }
+     LOG(ERROR) << __func__ << ": " << mType << ": patch id " << in_patchId << " not found";
+diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
+index 842f56c..82823d2 100644
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -27,6 +27,7 @@
+ #include "core-impl/StreamPrimary.h"
+ #include "core-impl/StreamStub.h"
+ #include "core-impl/Telephony.h"
++#include "primary/Speech.h"
+ 
+ using aidl::android::hardware::audio::common::areAllBitPositionFlagsSet;
+ using aidl::android::hardware::audio::common::hasMmapFlag;
+@@ -34,6 +35,7 @@ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+ using aidl::android::hardware::audio::core::StreamDescriptor;
+ using aidl::android::media::audio::common::AudioDeviceDescription;
++using aidl::android::media::audio::common::AudioDeviceType;
+ using aidl::android::media::audio::common::AudioInputFlags;
+ using aidl::android::media::audio::common::AudioIoFlags;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
+@@ -46,9 +48,66 @@ using aidl::android::media::audio::common::MicrophoneInfo;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
++namespace {
++
++// the call volume goes to the modem's speech downlink gain
++class TelephonyPrimary : public Telephony {
++  public:
++    ndk::ScopedAStatus setTelecomConfig(const TelecomConfig& in_config,
++                                        TelecomConfig* _aidl_return) override {
++        auto status = Telephony::setTelecomConfig(in_config, _aidl_return);
++        if (status.isOk() && in_config.voiceVolume.has_value())
++            Speech::get().setVolume(in_config.voiceVolume.value().value);
++        return status;
++    }
++};
++
++std::optional<AudioDeviceType> deviceType(const AudioPortConfig* c) {
++    if (c->ext.getTag() != AudioPortExt::device) return std::nullopt;
++    return c->ext.get<AudioPortExt::device>().device.type.type;
++}
++
++}  // namespace
++
++// A call: the Telephony Rx patch (to the call's output device) and the Telephony Tx one (from
++// its input device); the modem's speech path follows them
++void ModulePrimary::onAudioPatchChanged(int32_t patchId,
++                                        const std::vector<AudioPortConfig*>& sources,
++                                        const std::vector<AudioPortConfig*>& sinks) {
++    bool changed = false;
++    if (sources.empty()) {  // reset
++        if (patchId == mVoiceRxPatch) mVoiceRxPatch = 0, mVoiceOut.reset(), changed = true;
++        if (patchId == mVoiceTxPatch) mVoiceTxPatch = 0, mVoiceIn.reset(), changed = true;
++    } else {
++        for (auto src : sources) {
++            if (deviceType(src) == AudioDeviceType::IN_TELEPHONY_RX && !sinks.empty()) {
++                mVoiceRxPatch = patchId;
++                mVoiceOut = deviceType(sinks[0]);
++                changed = true;
++            }
++        }
++        for (auto sink : sinks) {
++            if (deviceType(sink) == AudioDeviceType::OUT_TELEPHONY_TX) {
++                mVoiceTxPatch = patchId;
++                mVoiceIn = deviceType(sources[0]);
++                changed = true;
++            }
++        }
++        // a patch id reused for something else
++        if (!changed && patchId == mVoiceRxPatch) mVoiceRxPatch = 0, mVoiceOut.reset(), changed = true;
++        if (!changed && patchId == mVoiceTxPatch) mVoiceTxPatch = 0, mVoiceIn.reset(), changed = true;
++    }
++    if (changed) Speech::get().route(mVoiceOut, mVoiceIn);
++}
++
++ndk::ScopedAStatus ModulePrimary::setMicMute(bool in_mute) {
++    Speech::get().setMicMute(in_mute);
++    return Module::setMicMute(in_mute);
++}
++
+ ndk::ScopedAStatus ModulePrimary::getTelephony(std::shared_ptr<ITelephony>* _aidl_return) {
+     if (!mTelephony) {
+-        mTelephony = ndk::SharedRefBase::make<Telephony>();
++        mTelephony = ndk::SharedRefBase::make<TelephonyPrimary>();
+     }
+     *_aidl_return = mTelephony.getInstance();
+     LOG(DEBUG) << __func__
+diff --git a/audio/aidl/default/include/core-impl/Module.h b/audio/aidl/default/include/core-impl/Module.h
+index 485cba5..911434c 100644
+--- a/audio/aidl/default/include/core-impl/Module.h
++++ b/audio/aidl/default/include/core-impl/Module.h
+@@ -201,6 +201,12 @@ class Module : public BnModule {
+     virtual ndk::ScopedAStatus checkAudioPatchEndpointsMatch(
+             const std::vector<::aidl::android::media::audio::common::AudioPortConfig*>& sources,
+             const std::vector<::aidl::android::media::audio::common::AudioPortConfig*>& sinks);
++    // A patch was set (created or updated) or reset (empty sources and sinks): device to device
++    // patches move no data through the HAL, hardware has to be told (e.g. a modem's voice path).
++    virtual void onAudioPatchChanged(
++            int32_t /*patchId*/,
++            const std::vector<::aidl::android::media::audio::common::AudioPortConfig*>& /*sources*/,
++            const std::vector<::aidl::android::media::audio::common::AudioPortConfig*>& /*sinks*/) {}
+     virtual void onExternalDeviceConnectionChanged(
+             const ::aidl::android::media::audio::common::AudioPort& audioPort, bool connected);
+     virtual void onPrepareToDisconnectExternalDevice(
+diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
+index c1997b7..b4063a9 100644
+--- a/audio/aidl/default/include/core-impl/ModulePrimary.h
++++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
+@@ -16,6 +16,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include "core-impl/Module.h"
+ 
+ namespace aidl::android::hardware::audio::core {
+@@ -28,6 +30,7 @@ class ModulePrimary final : public Module {
+     ndk::ScopedAStatus getFlushFromFrameSupport(
+             const ::aidl::android::media::audio::common::AudioPortConfig& in_config,
+             ::aidl::android::media::audio::common::FlushFromFrameSupport* _aidl_return) override;
++    ndk::ScopedAStatus setMicMute(bool in_mute) override;
+ 
+   protected:
+     ndk::ScopedAStatus getTelephony(std::shared_ptr<ITelephony>* _aidl_return) override;
+@@ -56,8 +59,17 @@ class ModulePrimary final : public Module {
+             ::aidl::android::media::audio::common::AudioPort* audioPort,
+             int32_t nextPortId) override;
+ 
++    void onAudioPatchChanged(
++            int32_t patchId,
++            const std::vector<::aidl::android::media::audio::common::AudioPortConfig*>& sources,
++            const std::vector<::aidl::android::media::audio::common::AudioPortConfig*>& sinks)
++            override;
++
+   private:
+     ChildInterface<ITelephony> mTelephony;
++    // a call's patches (Telephony Rx -> output device, input device -> Telephony Tx)
++    int32_t mVoiceRxPatch = 0, mVoiceTxPatch = 0;
++    std::optional<::aidl::android::media::audio::common::AudioDeviceType> mVoiceOut, mVoiceIn;
+ };
+ 
+ }  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/include/core-impl/Telephony.h b/audio/aidl/default/include/core-impl/Telephony.h
+index 0f8e93f..e769c02 100644
+--- a/audio/aidl/default/include/core-impl/Telephony.h
++++ b/audio/aidl/default/include/core-impl/Telephony.h
+@@ -26,7 +26,7 @@ class Telephony : public BnTelephony {
+   public:
+     Telephony();
+ 
+-  private:
++  protected:  // vendor extension: a module's own telephony (e.g. the call volume to a modem)
+     ndk::ScopedAStatus getSupportedAudioModes(
+             std::vector<::aidl::android::media::audio::common::AudioMode>* _aidl_return) override;
+     ndk::ScopedAStatus switchAudioMode(
+@@ -34,6 +34,7 @@ class Telephony : public BnTelephony {
+     ndk::ScopedAStatus setTelecomConfig(const TelecomConfig& in_config,
+                                         TelecomConfig* _aidl_return) override;
+ 
++  private:
+     const std::vector<::aidl::android::media::audio::common::AudioMode> mSupportedAudioModes = {
+             ::aidl::android::media::audio::common::AudioMode::NORMAL,
+             ::aidl::android::media::audio::common::AudioMode::RINGTONE,
+diff --git a/audio/aidl/default/primary/PrimaryRouting.h b/audio/aidl/default/primary/PrimaryRouting.h
+new file mode 100644
+index 0000000..7fac0fb
+--- /dev/null
++++ b/audio/aidl/default/primary/PrimaryRouting.h
+@@ -0,0 +1,136 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <aidl/android/media/audio/common/AudioDevice.h>
++#include <android-base/logging.h>
++#include <android-base/properties.h>
++#include <android-base/thread_annotations.h>
++#include <audio_route/audio_route.h>
++
++namespace aidl::android::hardware::audio::core {
++
++// Mixer routing of the primary streams (ro.vendor.audio.primary.mixer_paths, an audio_route
++// file): one path per device type, one current path for output and one for input. A voice call
++// adds "voice-<output path>" and "voice-<input path>" (a modem's speech PCM to the amplifiers /
++// codec and from the microphones) on top; when they go, the streams' own paths are applied
++// again, as both touch the same controls.
++class PrimaryRouting {
++  public:
++    using AudioDeviceType = ::aidl::android::media::audio::common::AudioDeviceType;
++
++    static PrimaryRouting& get() {
++        static PrimaryRouting instance;
++        return instance;
++    }
++
++    void route(bool isInput, const std::vector<::aidl::android::media::audio::common::AudioDevice>&
++                                     devices) {
++        if (devices.empty()) return;  // keep the path: no switching for a re-route
++        const char* next = pathForDevice(devices[0].type.type);
++        if (next == nullptr) return;
++        std::lock_guard l(mLock);
++        if (!initLocked()) return;
++        std::string& current = mPath[isInput ? 1 : 0];
++        if (current == next) return;
++        if (!current.empty()) audio_route_reset_path(mRoute, current.c_str());
++        LOG_IF(ERROR, audio_route_apply_path(mRoute, next) != 0)
++                << __func__ << ": no mixer path " << next;
++        if (!mVoice[0].empty() || !mVoice[1].empty()) applyVoiceLocked();
++        audio_route_update_mixer(mRoute);
++        LOG(INFO) << __func__ << ": " << (isInput ? "input" : "output") << " path " << current
++                  << " -> " << next;
++        current = next;
++    }
++
++    // the call's paths for its output / input device, nullopt: none (the call ended)
++    void voice(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in) {
++        std::lock_guard l(mLock);
++        if (!initLocked()) return;
++        std::string next[2];
++        if (out && pathForDevice(*out)) next[0] = std::string("voice-") + pathForDevice(*out);
++        if (in && pathForDevice(*in)) next[1] = std::string("voice-") + pathForDevice(*in);
++        if (next[0] == mVoice[0] && next[1] == mVoice[1]) return;
++        for (auto& v : mVoice)
++            if (!v.empty()) audio_route_reset_path(mRoute, v.c_str());
++        // the streams' paths again (the voice ones may have reset shared controls)
++        for (auto& p : mPath)
++            if (!p.empty()) audio_route_apply_path(mRoute, p.c_str());
++        mVoice[0] = next[0];
++        mVoice[1] = next[1];
++        applyVoiceLocked();
++        audio_route_update_mixer(mRoute);
++        LOG(INFO) << __func__ << ": voice paths \"" << mVoice[0] << "\", \"" << mVoice[1] << "\"";
++    }
++
++    static const char* pathForDevice(AudioDeviceType type) {
++        switch (type) {
++            case AudioDeviceType::OUT_SPEAKER:
++            case AudioDeviceType::OUT_SPEAKER_SAFE:
++                return "speaker";
++            case AudioDeviceType::OUT_SPEAKER_EARPIECE:
++                return "earpiece";
++            case AudioDeviceType::OUT_HEADSET:
++            case AudioDeviceType::OUT_HEADPHONE:
++                return "headphones";
++            case AudioDeviceType::IN_MICROPHONE:
++                return "builtin-mic";
++            case AudioDeviceType::IN_MICROPHONE_BACK:
++                return "back-mic";
++            case AudioDeviceType::IN_HEADSET:
++                return "headset-mic";
++            default:
++                return nullptr;
++        }
++    }
++
++  private:
++    bool initLocked() REQUIRES(mLock) {
++        if (!mInitTried) {
++            mInitTried = true;
++            const std::string paths =
++                    ::android::base::GetProperty("ro.vendor.audio.primary.mixer_paths", "");
++            if (!paths.empty()) {
++                mRoute = audio_route_init(
++                        ::android::base::GetIntProperty("ro.vendor.audio.primary.card", 0),
++                        paths.c_str());
++                LOG_IF(ERROR, mRoute == nullptr) << __func__ << ": cannot load " << paths;
++            }
++        }
++        return mRoute != nullptr;
++    }
++
++    void applyVoiceLocked() REQUIRES(mLock) {
++        for (auto& v : mVoice)
++            if (!v.empty())
++                LOG_IF(ERROR, audio_route_apply_path(mRoute, v.c_str()) != 0)
++                        << __func__ << ": no mixer path " << v;
++    }
++
++    std::mutex mLock;
++    struct audio_route* mRoute GUARDED_BY(mLock) = nullptr;
++    bool mInitTried GUARDED_BY(mLock) = false;
++    std::string mPath[2] GUARDED_BY(mLock);   // the streams': output, input
++    std::string mVoice[2] GUARDED_BY(mLock);  // a call's: output, input
++};
++
++}  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/primary/Speech.cpp b/audio/aidl/default/primary/Speech.cpp
+new file mode 100644
+index 0000000..4271a9f
+--- /dev/null
++++ b/audio/aidl/default/primary/Speech.cpp
+@@ -0,0 +1,329 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define LOG_TAG "AHAL_Speech"
++
++#include "Speech.h"
++
++#include <fcntl.h>
++#include <poll.h>
++#include <sound/asound.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <chrono>
++#include <climits>
++#include <cmath>
++#include <cstring>
++#include <string>
++
++#include <android-base/logging.h>
++#include <android-base/properties.h>
++#include <tinyalsa/asoundlib.h>
++
++#include "PrimaryRouting.h"
++
++namespace aidl::android::hardware::audio::core {
++
++using ::android::base::GetIntProperty;
++using ::android::base::GetProperty;
++
++namespace {
++
++/*
++ * The speech control of MediaTek's modems over CCCI (as their audio HAL's SpeechMessenger
++ * speaks it): 16-byte messages. Mailbox: u32 0xffffffff, u16 param, u16 message id, u32 0,
++ * u32 param. Payload: u32 0, u32 0, u32 0, u16 size + 6, u16 id, u16 0xa2a2, u16 type, u16
++ * size, data. The modem acks a message with its id | 0x8000. The shared memory (mmap of the
++ * device) is formatted as its sph_shm_t before use.
++ */
++constexpr size_t kShmSize = 0xd000;
++constexpr uint32_t kMagic = 0xffffffff;
++constexpr unsigned kAck = 0x8000;
++constexpr unsigned kDlGain = 0x2f00;  // param: 0.25 dB steps, 0x8000 mute
++constexpr unsigned kUlGain = 0x2f01;
++constexpr unsigned kUlMute = 0x2f02;
++constexpr unsigned kDlMute = 0x2f03;
++constexpr unsigned kUlSourceMute = 0x2f08;
++constexpr unsigned kDlMuteCodec = 0x2f09;
++constexpr unsigned kDlMuteDynamic = 0x2f0a;
++constexpr unsigned kSphOn = 0x2f20;
++constexpr unsigned kSphOff = 0x2f21;
++constexpr unsigned kSphEnhancement = 0x2f23;
++constexpr unsigned kSphInfo = 0x2f7b;   // the info again after the setup
++constexpr unsigned kAliveAck = 0x2fa0;  // the modem's "alive" (0xafa0) comes at its boot
++constexpr unsigned kTypeSphInfo = 0x19;
++constexpr int kDlGainMin = -40 * 4, kDlGainMax = 6 * 4;
++
++void put16(uint8_t* p, unsigned v) {
++    p[0] = v & 0xff;
++    p[1] = (v >> 8) & 0xff;
++}
++
++void put32(uint8_t* p, uint32_t v) {
++    put16(p, v & 0xffff);
++    put16(p + 2, v >> 16);
++}
++
++unsigned get16(const uint8_t* p) {
++    return p[0] | p[1] << 8;
++}
++
++uint32_t get32(const uint8_t* p) {
++    return get16(p) | static_cast<uint32_t>(get16(p + 2)) << 16;
++}
++
++// sph_info_t: a call (app 0), no Bluetooth, 48 kHz, the modem doing the speech processing,
++// MIUI's common parameters, two smart amplifiers
++void sphInfo(uint8_t b[128]) {
++    static const uint16_t common[5] = {6, 0xdabd, 0x7918, 0x2a00, 0x8001};
++    memset(b, 0, 128);
++    b[0] = 0;
++    b[1] = 0;
++    b[2] = 3;
++    b[3] = 0;
++    b[0x12] = 3;
++    for (int i = 0; i < 5; i++) put16(b + 0x1c + 2 * i, common[i]);
++    b[0x34] = 3;
++    b[0x54] = 2;
++}
++
++// guards, AP / MD flags, the speech parameter, AP data and MD data regions, checksum field
++void formatShm(uint8_t* s) {
++    static const uint32_t regions[3][2] = {{0x80, 0x3000}, {0x3080, 0x2000}, {0x5080, 0x7f60}};
++    memset(s, 0, kShmSize);
++    memset(s, '\n', 0x20);
++    put32(s + 0x20, 1);
++    for (int i = 0; i < 3; i++) {
++        put32(s + 0x28 + 0x10 * i, regions[i][0]);
++        put32(s + 0x2c + 0x10 * i, regions[i][1]);
++    }
++    put32(s + 0x7c, 0x7c);
++    memset(s + 0xcfe0, '\n', 0x20);
++}
++
++// stop threshold = the boundary: a playback then starts without data and neither direction ever
++// stops (the hostless PCM's pointer does not move); tinyalsa's config only holds 32 bits of it
++void neverStop(struct pcm* p, unsigned period, unsigned buffer) {
++    struct snd_pcm_sw_params sp = {};
++    sp.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
++    sp.period_step = 1;
++    sp.avail_min = period;
++    sp.start_threshold = 1;
++    sp.stop_threshold = buffer;
++    int fd = pcm_get_file_descriptor(p);
++    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sp) == 0) {  // returns the boundary
++        sp.stop_threshold = sp.boundary;
++        if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sp) == 0) return;
++    }
++    PLOG(ERROR) << __func__ << ": sw params";
++}
++
++size_t mailboxPkt(uint8_t pkt[16], unsigned msg, unsigned p16, uint32_t p32) {
++    put32(pkt, kMagic);
++    put16(pkt + 4, p16);
++    put16(pkt + 6, msg);
++    put32(pkt + 8, 0);
++    put32(pkt + 12, p32);
++    return 16;
++}
++
++}  // namespace
++
++Speech& Speech::get() {
++    static Speech instance;
++    return instance;
++}
++
++int Speech::dlGain(float volume) {
++    if (volume <= 0) return kDlGainMin;
++    return std::clamp(static_cast<int>(std::lround(240 * std::log10(volume))), kDlGainMin,
++                      kDlGainMax);
++}
++
++bool Speech::openLocked() {
++    if (mFd >= 0) return true;
++    const std::string dev = GetProperty("ro.vendor.audio.primary.speech_dev", "");
++    if (dev.empty()) return false;
++    mFd = open(dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
++    if (mFd < 0) {
++        PLOG(ERROR) << __func__ << ": " << dev;
++        return false;
++    }
++    void* shm = mmap(nullptr, kShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, mFd, 0);
++    if (shm == MAP_FAILED) {
++        PLOG(ERROR) << __func__ << ": mmap";
++        close(mFd);
++        mFd = -1;
++        return false;
++    }
++    mShm = static_cast<uint8_t*>(shm);
++    formatShm(mShm);
++    // its "alive" came at the modem's boot, with nobody listening
++    mailboxLocked(kAliveAck, 0);
++    return true;
++}
++
++void Speech::closeLocked() {
++    if (mShm) munmap(mShm, kShmSize);
++    mShm = nullptr;
++    if (mFd >= 0) close(mFd);
++    mFd = -1;
++}
++
++bool Speech::sendLocked(const uint8_t* pkt, size_t n) {
++    if (write(mFd, pkt, n) < 0) {
++        PLOG(ERROR) << __func__;
++        return false;
++    }
++    return true;
++}
++
++bool Speech::mailboxLocked(unsigned msg, unsigned p16, uint32_t p32) {
++    uint8_t pkt[16];
++    return sendLocked(pkt, mailboxPkt(pkt, msg, p16, p32));
++}
++
++// send, then read the modem's messages until the ack (a second at most)
++bool Speech::requestLocked(unsigned msg, const uint8_t* pkt, size_t n) {
++    if (!sendLocked(pkt, n)) return false;
++    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
++    for (;;) {
++        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
++                end - std::chrono::steady_clock::now());
++        if (left.count() <= 0) {
++            LOG(WARNING) << __func__ << ": no ack for 0x" << std::hex << msg;
++            return false;
++        }
++        pollfd p = {mFd, POLLIN, 0};
++        poll(&p, 1, static_cast<int>(left.count()));
++        uint8_t in[4096];
++        ssize_t r = read(mFd, in, sizeof(in));
++        if (r < 16) continue;
++        unsigned id = get32(in) == kMagic ? get16(in + 6) : (r >= 22 ? get32(in + 12) >> 16 : 0);
++        if (id == (msg | kAck)) return true;
++        if (id == 0xafa0) mailboxLocked(kAliveAck, 0);
++        LOG(VERBOSE) << __func__ << ": modem message 0x" << std::hex << id;
++    }
++}
++
++bool Speech::requestMailboxLocked(unsigned msg, unsigned p16) {
++    uint8_t pkt[16];
++    return requestLocked(msg, pkt, mailboxPkt(pkt, msg, p16, 0));
++}
++
++bool Speech::requestInfoLocked(unsigned msg) {
++    uint8_t pkt[22 + 128];
++    put32(pkt, 0);
++    put32(pkt + 4, 0);
++    put32(pkt + 8, 0);
++    put16(pkt + 12, 128 + 6);
++    put16(pkt + 14, msg);
++    put16(pkt + 16, 0xa2a2);
++    put16(pkt + 18, kTypeSphInfo);
++    put16(pkt + 20, 128);
++    sphInfo(pkt + 22);
++    return requestLocked(msg, pkt, sizeof(pkt));
++}
++
++// as MediaTek's HAL: the AFE path first (routes, the hostless PCM powering it), then speech on
++void Speech::onLocked(AudioDeviceType out, AudioDeviceType in) {
++    if (!openLocked()) return;
++    auto t0 = std::chrono::steady_clock::now();
++    PrimaryRouting::get().voice(out, in);
++    const int card = GetIntProperty("ro.vendor.audio.primary.card", 0);
++    const int device = GetIntProperty("ro.vendor.audio.primary.speech_pcm", -1);
++    if (device >= 0) {
++        // no data moves: the PCM only powers the path (never stops, whatever it reads)
++        struct pcm_config config = {};
++        config.channels = 2;
++        config.rate = 48000;
++        config.format = PCM_FORMAT_S16_LE;
++        config.period_size = 960;
++        config.period_count = 4;
++        for (int i = 0; i < 2; i++) {
++            mPcm[i] = pcm_open(card, device, i == 0 ? PCM_OUT : PCM_IN, &config);
++            if (pcm_is_ready(mPcm[i]))
++                neverStop(mPcm[i], config.period_size, config.period_size * config.period_count);
++            if (!pcm_is_ready(mPcm[i]) || pcm_start(mPcm[i]) != 0) {
++                LOG(ERROR) << __func__ << ": hostless PCM " << device << (i ? " capture" : " playback")
++                           << ": " << pcm_get_error(mPcm[i]);
++                pcm_close(mPcm[i]);
++                mPcm[i] = nullptr;
++            }
++        }
++    }
++    bool acked = requestInfoLocked(kSphOn);
++    // the modem's own gains and mutes start muted: 0 dB, all mutes off (gains and the codec
++    // mute are not acked), no speech enhancement (no parameters for it)
++    mailboxLocked(kDlGain, mDl & 0xffff);
++    mailboxLocked(kUlGain, 0);
++    mailboxLocked(kDlMuteCodec, 0);
++    requestMailboxLocked(kSphEnhancement, 0);
++    for (unsigned m : {kDlMute, kDlMuteDynamic, kUlMute, kUlSourceMute})
++        requestMailboxLocked(m, m == kUlMute && mMuted);
++    requestInfoLocked(kSphInfo);
++    mOn = true;
++    LOG(INFO) << __func__ << ": speech on (" << (acked ? "acked" : "no ack") << ", "
++              << std::chrono::duration_cast<std::chrono::milliseconds>(
++                         std::chrono::steady_clock::now() - t0)
++                         .count()
++              << " ms)";
++}
++
++void Speech::offLocked() {
++    requestMailboxLocked(kUlMute, 1);
++    requestMailboxLocked(kSphOff, 0);
++    requestMailboxLocked(kUlMute, 0);
++    for (auto& p : mPcm) {
++        if (p) pcm_close(p);
++        p = nullptr;
++    }
++    PrimaryRouting::get().voice(std::nullopt, std::nullopt);
++    closeLocked();
++    mOn = false;
++    LOG(INFO) << __func__ << ": speech off";
++}
++
++void Speech::route(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in) {
++    std::lock_guard l(mLock);
++    if (!out) {
++        if (mOn) offLocked();
++        return;
++    }
++    AudioDeviceType mic = in ? *in
++                          : *out == AudioDeviceType::OUT_HEADSET ? AudioDeviceType::IN_HEADSET
++                                                                 : AudioDeviceType::IN_MICROPHONE;
++    if (mOn) PrimaryRouting::get().voice(out, mic);  // a switch (speaker, headset) during the call
++    else onLocked(*out, mic);
++}
++
++void Speech::setMicMute(bool mute) {
++    std::lock_guard l(mLock);
++    if (mute != mMuted && mOn) requestMailboxLocked(kUlMute, mute);
++    mMuted = mute;
++}
++
++void Speech::setVolume(float volume) {
++    std::lock_guard l(mLock);
++    int gain = dlGain(volume);
++    if (gain != mDl && mOn) mailboxLocked(kDlGain, gain & 0xffff);
++    mDl = gain;
++}
++
++}  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/primary/Speech.h b/audio/aidl/default/primary/Speech.h
+new file mode 100644
+index 0000000..89d4945
+--- /dev/null
++++ b/audio/aidl/default/primary/Speech.h
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <mutex>
++#include <optional>
++
++#include <aidl/android/media/audio/common/AudioDeviceType.h>
++#include <android-base/thread_annotations.h>
++
++struct pcm;
++
++namespace aidl::android::hardware::audio::core {
++
++// A modem's speech path on MediaTek CCCI (ro.vendor.audio.primary.speech_dev, e.g.
++// /dev/ccci_aud): while a call's Telephony Rx patch exists, the modem's speech is on and its PCM
++// is routed to the call's devices through the AFE (PrimaryRouting's voice paths, a hostless PCM
++// device ro.vendor.audio.primary.speech_pcm holding the route powered). The modem processes the
++// speech; the call volume is its downlink gain, the mic mute its uplink mute.
++class Speech {
++  public:
++    using AudioDeviceType = ::aidl::android::media::audio::common::AudioDeviceType;
++    static Speech& get();
++
++    // the call's output / input devices; no output: the call's audio ended
++    void route(std::optional<AudioDeviceType> out, std::optional<AudioDeviceType> in);
++    void setMicMute(bool mute);
++    void setVolume(float volume);  // 0..1
++
++  private:
++    bool openLocked() REQUIRES(mLock);
++    void closeLocked() REQUIRES(mLock);
++    bool sendLocked(const uint8_t* pkt, size_t n) REQUIRES(mLock);
++    bool mailboxLocked(unsigned msg, unsigned p16, uint32_t p32 = 0) REQUIRES(mLock);
++    bool requestLocked(unsigned msg, const uint8_t* pkt, size_t n) REQUIRES(mLock);
++    bool requestMailboxLocked(unsigned msg, unsigned p16) REQUIRES(mLock);
++    bool requestInfoLocked(unsigned msg) REQUIRES(mLock);
++    void onLocked(AudioDeviceType out, AudioDeviceType in) REQUIRES(mLock);
++    void offLocked() REQUIRES(mLock);
++    static int dlGain(float volume);
++
++    std::mutex mLock;
++    int mFd GUARDED_BY(mLock) = -1;
++    uint8_t* mShm GUARDED_BY(mLock) = nullptr;
++    struct pcm* mPcm[2] GUARDED_BY(mLock) = {nullptr, nullptr};
++    bool mOn GUARDED_BY(mLock) = false;
++    bool mMuted GUARDED_BY(mLock) = false;
++    int mDl GUARDED_BY(mLock) = 0;  // 0.25 dB
++};
++
++}  // namespace aidl::android::hardware::audio::core
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index 19e8490..5222780 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -21,13 +21,12 @@
+ #include <Log.h>
+ #include <android-base/parseint.h>
+ #include <android-base/properties.h>
+-#include <android-base/thread_annotations.h>
+-#include <audio_route/audio_route.h>
+ #include <audio_utils/clock.h>
+ #include <error/Result.h>
+ #include <error/expected_utils.h>
+ 
+ #include "core-impl/StreamPrimary.h"
++#include "PrimaryRouting.h"
+ 
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+@@ -43,72 +42,6 @@ using android::base::GetProperty;
+ 
+ namespace aidl::android::hardware::audio::core {
+ 
+-namespace {
+-
+-// Mixer routing of the primary streams (ro.vendor.audio.primary.mixer_paths, an audio_route
+-// file): one path per device type, one current path for output and one for input.
+-class PrimaryRouting {
+-  public:
+-    static PrimaryRouting& get() {
+-        static PrimaryRouting instance;
+-        return instance;
+-    }
+-
+-    void route(bool isInput, const std::vector<AudioDevice>& devices) {
+-        if (devices.empty()) return;  // keep the path: no switching for a re-route
+-        const char* next = pathForDevice(devices[0]);
+-        if (next == nullptr) return;
+-        std::lock_guard l(mLock);
+-        if (!mInitTried) {
+-            mInitTried = true;
+-            const std::string paths = GetProperty("ro.vendor.audio.primary.mixer_paths", "");
+-            if (!paths.empty()) {
+-                mRoute = audio_route_init(GetIntProperty("ro.vendor.audio.primary.card", 0),
+-                                          paths.c_str());
+-                LOG_IF(ERROR, mRoute == nullptr) << __func__ << ": cannot load " << paths;
+-            }
+-        }
+-        if (mRoute == nullptr) return;
+-        std::string& current = mPath[isInput ? 1 : 0];
+-        if (current == next) return;
+-        if (!current.empty()) audio_route_reset_path(mRoute, current.c_str());
+-        LOG_IF(ERROR, audio_route_apply_path(mRoute, next) != 0)
+-                << __func__ << ": no mixer path " << next;
+-        audio_route_update_mixer(mRoute);
+-        LOG(INFO) << __func__ << ": " << (isInput ? "input" : "output") << " path " << current
+-                  << " -> " << next;
+-        current = next;
+-    }
+-
+-  private:
+-    static const char* pathForDevice(const AudioDevice& device) {
+-        switch (device.type.type) {
+-            case AudioDeviceType::OUT_SPEAKER:
+-            case AudioDeviceType::OUT_SPEAKER_SAFE:
+-                return "speaker";
+-            case AudioDeviceType::OUT_SPEAKER_EARPIECE:
+-                return "earpiece";
+-            case AudioDeviceType::OUT_HEADSET:
+-            case AudioDeviceType::OUT_HEADPHONE:
+-                return "headphones";
+-            case AudioDeviceType::IN_MICROPHONE:
+-                return "builtin-mic";
+-            case AudioDeviceType::IN_MICROPHONE_BACK:
+-                return "back-mic";
+-            case AudioDeviceType::IN_HEADSET:
+-                return "headset-mic";
+-            default:
+-                return nullptr;
+-        }
+-    }
+-
+-    std::mutex mLock;
+-    struct audio_route* mRoute GUARDED_BY(mLock) = nullptr;
+-    bool mInitTried GUARDED_BY(mLock) = false;
+-    std::string mPath[2] GUARDED_BY(mLock);  // output, input
+-};
+-
+-}  // namespace
+ 
+ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+     : StreamAlsaMonoPipe(context, metadata, 3 /*readWriteRetries*/),

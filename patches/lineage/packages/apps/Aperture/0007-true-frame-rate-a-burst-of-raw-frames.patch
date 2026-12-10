@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 15:10:00 +0100
+Subject: [PATCH] True frame rate: a burst of raw frames, the video made afterwards
+
+"True fps" in the options bar in video mode, where the camera lists the
+HAL's org.cezanne.burst.mode request key; next to it the seconds a burst
+can take in the current mode (by the free storage). With it on, the first
+press of the shutter makes the HAL store the sensor's raw frames at the
+sensor's full rate (request option 1), the second press, or the time
+running out, starts the recording with option 2: the HAL replays the
+burst into the recorder's stream, and the recording stops when no more
+frames come. No sound.
+
+A burst whose video was cut short (the app left, stopped) stays owed one:
+the part recorded is deleted, the HAL keeps the burst, and the video is
+made the next time the camera is ready in video mode.
+
+Above 1080p (QHD, UHD) more than 30 frames a second exist as a burst only:
+there the shutter takes one whatever the toggle says.
+---
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -16,6 +16,7 @@
+ import android.graphics.drawable.AnimatedVectorDrawable
+ import android.graphics.drawable.ColorDrawable
+ import android.hardware.camera2.CameraCharacteristics
++import android.hardware.camera2.CameraManager
+ import android.hardware.camera2.CaptureRequest
+ import android.icu.text.DecimalFormat
+ import android.net.Uri
+@@ -194,6 +195,11 @@
+     private val timerButton by lazy { findViewById<Button>(R.id.timerButton) }
+     private val videoFrameRateButton by lazy { findViewById<Button>(R.id.videoFrameRateButton) }
+     private val slowMotionButton by lazy { findViewById<Button>(R.id.slowMotionButton) }
++    private val trueFrameRateButton by lazy { findViewById<Button>(R.id.trueFrameRateButton) }
++
++    /** The camera HAL's raw burst control, where the camera has it. */
++    private val burstModeKey = CaptureRequest.Key("org.cezanne.burst.mode", Int::class.javaObjectType)
++    private var burstSupported = false
+     private val videoQualityButton by lazy { findViewById<Button>(R.id.videoQualityButton) }
+     private val videoRecordingStateButton by lazy { findViewById<ImageButton>(R.id.videoRecordingStateButton) }
+     private val videoDynamicRangeButton by lazy { findViewById<Button>(R.id.videoDynamicRangeButton) }
+@@ -476,6 +482,7 @@
+         videoQualityButton.setOnClickListener { viewModel.cycleVideoQuality() }
+         videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
+         slowMotionButton.setOnClickListener { viewModel.toggleSlowMotion() }
++        trueFrameRateButton.setOnClickListener { viewModel.toggleTrueFrameRate() }
+         videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
+         effectButton.setOnClickListener { viewModel.cycleExtensionMode() }
+         bokehButton.setOnClickListener { viewModel.toggleExtensionMode(ExtensionMode.BOKEH) }
+@@ -820,6 +827,7 @@
+                 aspectRatioButton.isVisible = cameraMode != CameraMode.VIDEO
+                 videoQualityButton.isVisible = cameraMode == CameraMode.VIDEO
+                 videoFrameRateButton.isVisible = cameraMode == CameraMode.VIDEO
++                trueFrameRateButton.isVisible = cameraMode == CameraMode.VIDEO && burstSupported
+                 slowMotionButton.isVisible = cameraMode == CameraMode.VIDEO &&
+                         (viewModel.videoFrameRate.value?.value ?: 0) >=
+                         CameraViewModel.SLOW_MOTION_MIN_FRAME_RATE
+@@ -1388,6 +1396,38 @@
+         }
+ 
+         launch {
++            viewModel.burstEnabled.collectLatest { enabled ->
++                trueFrameRateButton.alpha = if (enabled) 1f else 0.5f
++            }
++        }
++
++        launch {
++            viewModel.burstCapacity.collectLatest { seconds ->
++                trueFrameRateButton.text = if (seconds > 0) {
++                    resources.getString(R.string.true_frame_rate_seconds, seconds)
++                } else {
++                    resources.getString(R.string.true_frame_rate)
++                }
++            }
++        }
++
++        launch {
++            viewModel.cameraConfiguration.collectLatest { viewModel.updateBurstCapacity() }
++        }
++
++        launch {
++            viewModel.burstMode.collectLatest { burstMode ->
++                applyManualFocus()
++                if (burstMode == CameraViewModel.BURST_REPLAY) {
++                    Toast.makeText(
++                        this@CameraActivity, R.string.true_frame_rate_processing,
++                        Toast.LENGTH_LONG
++                    ).show()
++                }
++            }
++        }
++
++        launch {
+             viewModel.isVideoFrameRateButtonEnabled.collectLatest { isVideoFrameRateButtonEnabled ->
+                 videoFrameRateButton.isEnabled = isVideoFrameRateButtonEnabled
+             }
+@@ -1822,7 +1862,19 @@
+                 .setHotPixelMode(camera2Options.hotPixelMode)
+                 .build()
+             baseCaptureRequestOptions = options
++            // Raw bursts: where the camera lists the HAL's request key
++            burstSupported = runCatching {
++                getSystemService(CameraManager::class.java)
++                    .getCameraCharacteristics(cameraConfiguration.camera.cameraId)
++                    .availableCaptureRequestKeys.any { key -> key.name == burstModeKey.name }
++            }.getOrDefault(false)
++            val video = cameraConfiguration is CameraConfiguration.Video
++            trueFrameRateButton.isVisible = video && burstSupported
+             camera2CameraControl.setCaptureRequestOptions(options)
++            // A burst left without its video: made now
++            if (burstSupported && video) {
++                viewModel.resumeBurst()
++            }
+         }
+ 
+         // Restore settings that can be set on the fly
+@@ -1901,6 +1953,9 @@
+         val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: return
+         val base = baseCaptureRequestOptions ?: return
+         val builder = CaptureRequestOptions.Builder.from(base)
++        if (burstSupported && viewModel.burstMode.value != CameraViewModel.BURST_NONE) {
++            builder.setCaptureRequestOption(burstModeKey, viewModel.burstMode.value)
++        }
+         if (manualExposureNs != null || manualIso != null) {
+             builder.setCaptureRequestOption(
+                 CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF
+diff --git a/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt b/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
+--- a/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
++++ b/app/src/main/java/org/lineageos/aperture/repositories/PreferencesRepository.kt
+@@ -156,6 +156,34 @@
+     ).asPreferenceHolder()
+ 
+     /**
++     * True frame rate: a recording is first stored as raw sensor frames at the sensor's full
++     * rate and made into a video afterwards. A toggle in the options bar.
++     */
++    val trueFrameRate = primitivePreference(
++        key = "true_frame_rate",
++        defaultValue = false,
++    ).asPreferenceHolder()
++
++    /**
++     * A burst was taken and its video is not made yet (the app was left or stopped in the
++     * middle): the camera HAL keeps the burst until the next one, and the video is made
++     * when the camera is next ready.
++     */
++    val burstPending = primitivePreference(
++        key = "burst_pending",
++        defaultValue = false,
++    ).asPreferenceHolder()
++
++    /**
++     * The name of the recording a burst's video is being written to. Still set when the
++     * app starts: it was stopped in the middle, and that file is a part of the video only.
++     */
++    val burstOutput = primitivePreference<String?>(
++        key = "burst_output",
++        defaultValue = null,
++    ).asPreferenceHolder()
++
++    /**
+      * Slow motion: recordings at 120 fps and more are saved to play at 30. A toggle in the
+      * options bar.
+      */
+diff --git a/app/src/main/java/org/lineageos/aperture/utils/StorageUtils.kt b/app/src/main/java/org/lineageos/aperture/utils/StorageUtils.kt
+--- a/app/src/main/java/org/lineageos/aperture/utils/StorageUtils.kt
++++ b/app/src/main/java/org/lineageos/aperture/utils/StorageUtils.kt
+@@ -74,7 +74,7 @@
+             .build()
+     }
+ 
+-    private fun getTimeString(timestamp: Long): String {
++    fun getTimeString(timestamp: Long): String {
+         return SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(timestamp)
+     }
+ }
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -9,12 +9,16 @@
+ import android.app.Application
+ import android.content.Intent
+ import android.content.IntentFilter
++import android.provider.MediaStore
+ import android.graphics.ImageFormat
+ import android.location.LocationManager
+ import android.net.Uri
+ import android.os.BatteryManager
+ import android.os.Build
++import android.os.Environment
+ import android.os.PowerManager
++import android.os.StatFs
++import android.os.SystemClock
+ import android.util.Log
+ import android.view.OrientationEventListener
+ import androidx.camera.core.AspectRatio
+@@ -35,6 +39,7 @@
+ import androidx.lifecycle.viewModelScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.channels.awaitClose
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableSharedFlow
+@@ -1157,7 +1162,163 @@
+         }
+     }
+ 
++    /**
++     * True frame rate. The camera HAL (the Redmi K30 Ultra's) stores the sensor's raw frames
++     * of a burst at the sensor's full rate, whatever its image processing and the encoder
++     * manage, and replays them afterwards into the recorder's stream with timestamps at the
++     * rate they were taken at. [burstMode] goes into the capture requests
++     * (org.cezanne.burst.mode): 1 while the burst is taken (first press of the shutter), 2
++     * while the recording is made of it (second press, or the storage full).
++     */
++    val trueFrameRate = MutableStateFlow(preferencesRepository.trueFrameRate.value)
++    val burstMode = MutableStateFlow(BURST_NONE)
++
++    init {
++        // The part of a burst's video written when the app was stopped in the middle
++        preferencesRepository.burstOutput.value?.let { name ->
++            preferencesRepository.burstOutput.value = null
++            viewModelScope.launch(Dispatchers.IO) {
++                runCatching {
++                    val deleted = applicationContext.contentResolver.delete(
++                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
++                        "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
++                        arrayOf("$name%"),
++                    )
++                    Log.i(LOG_TAG, "Unfinished burst video $name: $deleted removed")
++                }
++            }
++        }
++        // Temporary files of a slow motion rewrite that was cut short
++        viewModelScope.launch(Dispatchers.IO) {
++            applicationContext.cacheDir.listFiles()?.filter {
++                it.name.startsWith("slow-motion-")
++            }?.forEach { it.delete() }
++        }
++    }
++
++    /** Seconds a burst can take in the current mode, by the free storage. */
++    val burstCapacity = MutableStateFlow(0)
++
++    /** The shutter takes a burst: the user's choice, or the mode has no other way. */
++    val burstEnabled = MutableStateFlow(preferencesRepository.trueFrameRate.value)
++    private var burstRequired = false
++
++    private var burstJob: Job? = null
++
++    fun toggleTrueFrameRate() {
++        if (burstMode.value != BURST_NONE || burstRequired) {
++            return
++        }
++        val enabled = !trueFrameRate.value
++        preferencesRepository.trueFrameRate.value = enabled
++        trueFrameRate.value = enabled
++        updateBurstCapacity()
++    }
++
++    /**
++     * The HAL keeps 3 GB free and takes 12 GB at most; a frame compresses to about 0.4 of
++     * its 16 bits a sample (dark scenes less).
++     */
++    fun updateBurstCapacity() {
++        val video = _cameraConfiguration.value as? CameraConfiguration.Video
++        val fps = (video?.videoFrameRate ?: videoFrameRate.value)?.value ?: 30
++        // Above 1080p more than 30 frames a second exist as a burst only: neither the
++        // camera's processing nor an encoder follows the sensor there
++        burstRequired = fps > 30 &&
++                (video?.videoQuality == Quality.UHD || video?.videoQuality == Quality.QHD)
++        burstEnabled.value = trueFrameRate.value || burstRequired
++        val pixels = when {
++            fps >= 240 -> 1920L * 1080
++            fps >= 120 -> 2312L * 1736
++            fps >= 60 -> 4624L * 2600
++            else -> 4624L * 3472
++        }
++        val free = runCatching { StatFs(Environment.getDataDirectory().path).availableBytes }
++            .getOrDefault(0L)
++        val budget = (free - (3L shl 30)).coerceIn(0L, 12L shl 30)
++        burstCapacity.value = (budget / (pixels * 2 * 0.4 * fps)).toInt()
++    }
++
++    private fun startBurst() {
++        val capacity = burstCapacity.value
++        // Whatever happens from here on, what was stored is owed its video
++        preferencesRepository.burstPending.value = true
++        cameraSoundsUtils.playStartVideoRecording()
++        cameraState.value = CameraState.RECORDING_VIDEO
++        videoRecordingDuration.value = 0L
++        burstMode.value = BURST_CAPTURE
++        burstJob = viewModelScope.launch {
++            val start = SystemClock.elapsedRealtimeNanos()
++            while (burstMode.value == BURST_CAPTURE) {
++                val elapsed = SystemClock.elapsedRealtimeNanos() - start
++                videoRecordingDuration.value = elapsed
++                if (elapsed >= capacity * 1_000_000_000L) {
++                    finishBurst()
++                    break
++                }
++                delay(100)
++            }
++        }
++    }
++
++    /** The burst is taken: the recording is made of its replay. */
++    private fun finishBurst() {
++        if (burstMode.value != BURST_CAPTURE) {
++            return
++        }
++        // From here until its video is whole the burst is owed one
++        preferencesRepository.burstPending.value = true
++        burstMode.value = BURST_REPLAY
++        cameraState.value = CameraState.IDLE
++        captureVideo()
++    }
++
++    /**
++     * A burst whose video was never finished (the app was left or stopped while it was
++     * made): the HAL still has it if nothing restarted since. Called when the camera is
++     * ready in video mode; without a burst there no frames come and the try ends by itself.
++     */
++    fun resumeBurst() {
++        Log.i(
++            LOG_TAG,
++            "Burst owed a video: ${preferencesRepository.burstPending.value}, mode " +
++                    "${burstMode.value}, camera ${cameraState.value}"
++        )
++        if (!preferencesRepository.burstPending.value || burstMode.value != BURST_NONE ||
++            cameraState.value != CameraState.IDLE
++        ) {
++            return
++        }
++        burstResumed = true
++        burstMode.value = BURST_REPLAY
++        captureVideo()
++    }
++
++    private var burstResumed = false
++
+     fun captureVideo() {
++        if (burstMode.value == BURST_CAPTURE) {
++            finishBurst()
++            return
++        }
++        if (burstMode.value == BURST_REPLAY && cameraState.value != CameraState.IDLE) {
++            // The replay ends by itself
++            return
++        }
++        if (burstMode.value == BURST_NONE && cameraState.value == CameraState.IDLE) {
++            updateBurstCapacity()
++        }
++        if (burstEnabled.value && burstMode.value == BURST_NONE &&
++            cameraState.value == CameraState.IDLE
++        ) {
++            if (burstCapacity.value >= 1) {
++                startBurst()
++                return
++            }
++            // No burst in this mode or no room for one: an ordinary recording
++        }
++        val replay = burstMode.value == BURST_REPLAY
++
+         if (cameraState.value != CameraState.IDLE) {
+             if (cameraController.isRecording) {
+                 // Stop the current recording session.
+@@ -1173,19 +1334,44 @@
+         videoRecordingDuration.value = 0L
+ 
+         // Create output options object which contains file + metadata
++        val outputTime = System.currentTimeMillis()
+         val outputOptions = StorageUtils.getVideoMediaStoreOutputOptions(
+             applicationContext.contentResolver,
+-            System.currentTimeMillis(),
++            outputTime,
+             location.value.takeUnless { inSingleCaptureMode.value }
+         )
++        if (replay) {
++            preferencesRepository.burstOutput.value = StorageUtils.getTimeString(outputTime)
++        }
+ 
+         // Slow motion: how many times slower this recording will play
+         val slowMotionFactor = videoFrameRate.value?.value?.takeIf {
+             slowMotion.value && it >= SLOW_MOTION_MIN_FRAME_RATE
+         }?.let { it / SLOW_MOTION_PLAYBACK_FRAME_RATE }
+ 
+-        // Play shutter sound
+-        val delayTime = if (cameraSoundsUtils.playStartVideoRecording()) 500L else 0L
++        // Play shutter sound (a burst's was played when it started)
++        val delayTime = if (!replay && cameraSoundsUtils.playStartVideoRecording()) 500L else 0L
++
++        // A replay has no frames for a while once it is through: the end of the recording
++        var replayProgress = SystemClock.elapsedRealtime()
++        var replayFrames = false
++        // Whether the recording ended because the replay was through (or there was none)
++        var replayDone = false
++        val noFramesTimeout = if (burstResumed) 8000 else 15000
++        burstResumed = false
++        if (replay) {
++            burstJob = viewModelScope.launch {
++                while (burstMode.value == BURST_REPLAY) {
++                    delay(250)
++                    val quiet = SystemClock.elapsedRealtime() - replayProgress
++                    if (quiet > (if (replayFrames) 2500 else noFramesTimeout)) {
++                        replayDone = true
++                        videoRecording.value?.stop()
++                        break
++                    }
++                }
++            }
++        }
+ 
+         viewModelScope.launch {
+             delay(delayTime)
+@@ -1193,7 +1379,7 @@
+             // Start recording
+             videoRecording.value = cameraController.startRecording(
+                 outputOptions,
+-                videoAudioConfig,
++                if (replay) AudioConfig.AUDIO_DISABLED else videoAudioConfig,
+                 cameraExecutor,
+             ) {
+                 viewModelScope.launch {
+@@ -1214,12 +1400,28 @@
+                     }
+ 
+                     is VideoRecordEvent.Status -> {
++                        if (it.recordingStats.recordedDurationNanos !=
++                            videoRecordingDuration.value
++                        ) {
++                            replayProgress = SystemClock.elapsedRealtime()
++                            replayFrames = replayFrames ||
++                                    it.recordingStats.recordedDurationNanos > 0
++                        }
+                         videoRecordingDuration.value = it.recordingStats.recordedDurationNanos
+                     }
+ 
+                     is VideoRecordEvent.Finalize -> {
+                         cameraSoundsUtils.playStopVideoRecording()
+-                        if (it.error != VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
++                        if (replay && !replayDone) {
++                            // Cut short (the app was left): this file is a part of the
++                            // burst only. It goes; the burst stays owed its video.
++                            val partial = it.outputResults.outputUri
++                            viewModelScope.launch(Dispatchers.IO) {
++                                runCatching {
++                                    applicationContext.contentResolver.delete(partial, null, null)
++                                }
++                            }
++                        } else if (it.error != VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
+                             Log.d(
+                                 LOG_TAG,
+                                 "Video capture succeeded: ${it.outputResults.outputUri}",
+@@ -1242,6 +1444,14 @@
+                         }
+                         cameraState.value = CameraState.IDLE
+                         videoRecording.value = null
++                        if (replay) {
++                            preferencesRepository.burstOutput.value = null
++                            if (replayDone) {
++                                preferencesRepository.burstPending.value = false
++                            }
++                            burstMode.value = BURST_NONE
++                            updateBurstCapacity()
++                        }
+                     }
+                 }
+             }
+@@ -1936,6 +2146,10 @@
+     }
+ 
+     companion object {
++        const val BURST_NONE = 0
++        const val BURST_CAPTURE = 1
++        const val BURST_REPLAY = 2
++
+         const val SLOW_MOTION_MIN_FRAME_RATE = 120
+         const val SLOW_MOTION_PLAYBACK_FRAME_RATE = 30
+ 
+diff --git a/app/src/main/res/layout/activity_camera.xml b/app/src/main/res/layout/activity_camera.xml
+--- a/app/src/main/res/layout/activity_camera.xml
++++ b/app/src/main/res/layout/activity_camera.xml
+@@ -257,6 +257,13 @@
+                 android:text="@string/video_framerate_auto" />
+ 
+             <Button
++                android:id="@+id/trueFrameRateButton"
++                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
++                android:drawableTop="@drawable/ic_video_frame_rate"
++                android:text="@string/true_frame_rate"
++                android:visibility="gone" />
++
++            <Button
+                 android:id="@+id/slowMotionButton"
+                 style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                 android:drawableTop="@drawable/ic_video_frame_rate"
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -36,6 +36,9 @@
+ 
+     <string name="video_framerate_auto">AUTO FPS</string>
+     <string name="slow_motion">Slow-mo</string>
++    <string name="true_frame_rate">True fps</string>
++    <string name="true_frame_rate_seconds">True fps <xliff:g example="30" id="seconds">%d</xliff:g> s</string>
++    <string name="true_frame_rate_processing">Making the video of the burst…</string>
+     <string name="video_framerate_value"><xliff:g example="60" id="fps">%d</xliff:g> FPS</string>
+ 
+     <string name="effect_none">NONE</string>

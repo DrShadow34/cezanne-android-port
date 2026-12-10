@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Routes of the mt8192_mt6359 "cezanne" card for the audio HAL's primary
+    streams (audio_route format, ro.vendor.audio.primary.mixer_paths; patch to
+    hardware/interfaces). Taken from the Arch port's UCM (cezanne-HiFi.conf).
+    The top level is the state without a device; the HAL applies one output
+    and one input path. Amp firmware, calibration and the fixed amp settings:
+    init.cezanne.audio.sh.
+-->
+<mixer>
+    <!-- DL1 (PCM 0) -> I2S3 -> both CS35L41 amps; amps powered down -->
+    <ctl name="I2S3_CH1 DL1_CH1" value="1" />
+    <ctl name="I2S3_CH2 DL1_CH2" value="1" />
+    <ctl name="Speakers Switch" value="0" />
+    <ctl name="Earpiece Switch" value="0" />
+    <ctl name="Top PCM Source" value="DSP" />
+    <ctl name="Top Analog PCM Volume" value="17" />
+    <!-- MT6359 headphone amp off -->
+    <ctl name="ADDA_DL_CH1 DL1_CH1" value="0" />
+    <ctl name="ADDA_DL_CH2 DL1_CH2" value="0" />
+    <ctl name="DAC In Mux" value="Normal Path" />
+    <ctl name="HP Mux" value="Open" />
+    <ctl name="Headset Volume" value="10" />
+    <!-- MT6359 ADCs -> ADDA UL -> UL1 (PCM 10); no microphone selected -->
+    <ctl name="UL1_CH1 ADDA_UL_CH1" value="1" />
+    <ctl name="UL1_CH2 ADDA_UL_CH2" value="1" />
+    <ctl name="UL_SRC_MUX" value="AMIC" />
+    <ctl name="MISO0_MUX" value="UL1_CH1" />
+    <ctl name="MISO1_MUX" value="UL1_CH2" />
+    <ctl name="ADC_L_Mux" value="Idle" />
+    <ctl name="ADC_R_Mux" value="Idle" />
+    <ctl name="PGA_L_Mux" value="None" />
+    <ctl name="PGA_R_Mux" value="None" />
+    <ctl name="PGA1 Volume" value="4" />
+    <ctl name="PGA2 Volume" value="4" />
+    <!-- the modem's speech PCM 2 not connected (no call) -->
+    <ctl name="PCM_2_PB_CH1 ADDA_UL_CH1" value="0" />
+    <ctl name="PCM_2_PB_CH2 ADDA_UL_CH2" value="0" />
+    <ctl name="UL2_CH1 PCM_2_CAP_CH1" value="0" />
+    <ctl name="UL2_CH2 PCM_2_CAP_CH1" value="0" />
+    <ctl name="PCM_2_PB_CH1 DL2_CH1" value="0" />
+    <ctl name="PCM_2_PB_CH2 DL2_CH2" value="0" />
+    <ctl name="UL_MONO_1_CH1 PCM_2_CAP_CH1" value="0" />
+    <ctl name="I2S3_CH1 PCM_2_CAP_CH1" value="0" />
+    <ctl name="I2S3_CH2 PCM_2_CAP_CH1" value="0" />
+    <ctl name="ADDA_DL_CH1 PCM_2_CAP_CH1" value="0" />
+    <ctl name="ADDA_DL_CH2 PCM_2_CAP_CH1" value="0" />
+
+    <!-- MIUI's media path SPK_OUT: both amps through their DSPs, bottom = left
+         slot, top = right (UCM Speaker2) -->
+    <path name="speaker">
+        <ctl name="Speakers Switch" value="1" />
+        <ctl name="Earpiece Switch" value="1" />
+    </path>
+
+    <!-- MIUI receiver_output: the top amp alone, straight from the ASP, amp
+         gain 0 (UCM Earpiece) -->
+    <path name="earpiece">
+        <ctl name="Earpiece Switch" value="1" />
+        <ctl name="Top PCM Source" value="ASP" />
+        <ctl name="Top Analog PCM Volume" value="0" />
+    </path>
+
+    <!-- USB-C analog headset (FSA4480 audio accessory mode): MT6359 headphone
+         amp from ADDA DL, I2S3 to the amps cut (UCM Headphones) -->
+    <path name="headphones">
+        <ctl name="ADDA_DL_CH1 DL1_CH1" value="1" />
+        <ctl name="ADDA_DL_CH2 DL1_CH2" value="1" />
+        <ctl name="I2S3_CH1 DL1_CH1" value="0" />
+        <ctl name="I2S3_CH2 DL1_CH2" value="0" />
+        <ctl name="HP Mux" value="Audio Playback" />
+    </path>
+
+    <!-- main mic AIN0 left, AIN2 right (UCM Mic) -->
+    <path name="builtin-mic">
+        <ctl name="ADC_L_Mux" value="Left Preamplifier" />
+        <ctl name="ADC_R_Mux" value="Right Preamplifier" />
+        <ctl name="PGA_L_Mux" value="AIN0" />
+        <ctl name="PGA_R_Mux" value="AIN2" />
+    </path>
+
+    <!-- camcorder (MIUI's builtin_Mic_BackMic): the camera-side mic AIN2
+         left, the main mic AIN0 right -->
+    <path name="back-mic">
+        <ctl name="MISO0_MUX" value="UL1_CH2" />
+        <ctl name="MISO1_MUX" value="UL1_CH1" />
+        <ctl name="ADC_L_Mux" value="Left Preamplifier" />
+        <ctl name="ADC_R_Mux" value="Right Preamplifier" />
+        <ctl name="PGA_L_Mux" value="AIN0" />
+        <ctl name="PGA_R_Mux" value="AIN2" />
+    </path>
+
+    <!-- headset mic AIN1 (MIC_BIAS_1) on both channels (UCM Headset) -->
+    <path name="headset-mic">
+        <ctl name="MISO1_MUX" value="UL1_CH1" />
+        <ctl name="ADC_L_Mux" value="Left Preamplifier" />
+        <ctl name="PGA_L_Mux" value="AIN1" />
+    </path>
+
+    <!-- calls (the Arch port's cezanne-speechd routes): the HAL applies
+         "voice-<output path>" and "voice-<input path>" on top of the streams'
+         paths while a call's Telephony Rx / Tx patches exist. Modem downlink
+         (PCM 2 capture, mono) to both amp slots or the headphone amp; the
+         microphones to the modem's uplink. -->
+    <path name="voice-earpiece">
+        <path name="earpiece" />
+        <ctl name="Speakers Switch" value="0" />
+        <ctl name="I2S3_CH1 PCM_2_CAP_CH1" value="1" />
+        <ctl name="I2S3_CH2 PCM_2_CAP_CH1" value="1" />
+    </path>
+
+    <!-- speakerphone: both amps, as MIUI's voice speaker path -->
+    <path name="voice-speaker">
+        <path name="speaker" />
+        <ctl name="Top PCM Source" value="DSP" />
+        <ctl name="Top Analog PCM Volume" value="17" />
+        <ctl name="I2S3_CH1 PCM_2_CAP_CH1" value="1" />
+        <ctl name="I2S3_CH2 PCM_2_CAP_CH1" value="1" />
+    </path>
+
+    <path name="voice-headphones">
+        <path name="headphones" />
+        <ctl name="ADDA_DL_CH1 PCM_2_CAP_CH1" value="1" />
+        <ctl name="ADDA_DL_CH2 PCM_2_CAP_CH1" value="1" />
+    </path>
+
+    <path name="voice-builtin-mic">
+        <path name="builtin-mic" />
+        <ctl name="PCM_2_PB_CH1 ADDA_UL_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH2 ADDA_UL_CH2" value="1" />
+    </path>
+
+    <path name="voice-headset-mic">
+        <path name="headset-mic" />
+        <ctl name="PCM_2_PB_CH1 ADDA_UL_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH2 ADDA_UL_CH2" value="1" />
+    </path>
+
+    <!-- A call's uplink through the HAL's speech filter (echo cancelling,
+         noise suppression: libcezanne_speechfilter), as the Arch port's call
+         chain: the microphones are read from UL1 = Capture_1 (PCM 10, the
+         recording streams' device: its routes are the top level's), the
+         modem's downlink from UL_MONO_1 = Capture_Mono_1 (PCM 18, mono: the
+         echo canceller's reference), DL2 = Playback_2 (PCM 2) goes to the
+         modem. (UL4 = Capture_4 opened but never delivered a period.) -->
+    <path name="voice-filter-builtin-mic">
+        <path name="builtin-mic" />
+        <ctl name="UL_MONO_1_CH1 PCM_2_CAP_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH1 DL2_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH2 DL2_CH2" value="1" />
+    </path>
+
+    <path name="voice-filter-headset-mic">
+        <path name="headset-mic" />
+        <ctl name="UL_MONO_1_CH1 PCM_2_CAP_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH1 DL2_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH2 DL2_CH2" value="1" />
+    </path>
+
+    <!-- A call bridged by the framework (Bluetooth headset): streams on the
+         modem's speech PCM. Downlink (mono) to both channels of UL2 =
+         Capture_2; DL2 = Playback_2 to the uplink. -->
+    <path name="telephony-rx">
+        <ctl name="UL2_CH1 PCM_2_CAP_CH1" value="1" />
+        <ctl name="UL2_CH2 PCM_2_CAP_CH1" value="1" />
+    </path>
+
+    <path name="telephony-tx">
+        <ctl name="PCM_2_PB_CH1 DL2_CH1" value="1" />
+        <ctl name="PCM_2_PB_CH2 DL2_CH2" value="1" />
+    </path>
+</mixer>

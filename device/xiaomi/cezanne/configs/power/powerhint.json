@@ -1,0 +1,185 @@
+{
+    "Nodes": [
+        {
+            "Name": "TAUClampMin",
+            "Paths": [
+                "/dev/cpuctl/top-app/cpu.uclamp.min"
+            ],
+            "Values": [
+                "40",
+                "0"
+            ],
+            "DefaultIndex": 1,
+            "ResetOnInit": true
+        },
+        {
+            "Name": "FGUClampMin",
+            "Paths": [
+                "/dev/cpuctl/foreground/cpu.uclamp.min"
+            ],
+            "Values": [
+                "40",
+                "0"
+            ],
+            "DefaultIndex": 1,
+            "ResetOnInit": true
+        },
+        {
+            "Name": "CPUBigClusterMinFreq",
+            "Paths": [
+                "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq"
+            ],
+            "Values": [
+                "2068000",
+                "1526000",
+                "730000"
+            ],
+            "DefaultIndex": 2,
+            "ResetOnInit": true
+        },
+        {
+            "Name": "CPULittleClusterMinFreq",
+            "Paths": [
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq"
+            ],
+            "Values": [
+                "1500000",
+                "500000"
+            ],
+            "DefaultIndex": 1,
+            "ResetOnInit": true
+        },
+        {
+            "Name": "GPUMinFreq",
+            "Paths": [
+                "/sys/class/devfreq/13000000.gpu/min_freq"
+            ],
+            "Values": [
+                "836000000",
+                "553000000",
+                "350000000"
+            ],
+            "DefaultIndex": 1,
+            "ResetOnInit": true
+        },
+        {
+            "Name": "DoubleTapWake",
+            "Paths": [
+                "/sys/bus/i2c/devices/0-005d/double_tap_wake"
+            ],
+            "Values": [
+                "1",
+                "0"
+            ],
+            "DefaultIndex": 1,
+            "ResetOnInit": true
+        }
+    ],
+    "Actions": [
+        {
+            "PowerHint": "INTERACTION",
+            "Node": "TAUClampMin",
+            "Value": "40",
+            "Duration": 1500
+        },
+        {
+            "PowerHint": "INTERACTION",
+            "Node": "FGUClampMin",
+            "Value": "40",
+            "Duration": 1500
+        },
+        {
+            "PowerHint": "LAUNCH",
+            "Node": "TAUClampMin",
+            "Value": "40",
+            "Duration": 3000
+        },
+        {
+            "PowerHint": "LAUNCH",
+            "Node": "FGUClampMin",
+            "Value": "40",
+            "Duration": 3000
+        },
+        {
+            "PowerHint": "LAUNCH",
+            "Node": "CPUBigClusterMinFreq",
+            "Value": "2068000",
+            "Duration": 3000
+        },
+        {
+            "PowerHint": "LAUNCH",
+            "Node": "CPULittleClusterMinFreq",
+            "Value": "1500000",
+            "Duration": 3000
+        },
+        {
+            "PowerHint": "LAUNCH",
+            "Node": "GPUMinFreq",
+            "Value": "553000000",
+            "Duration": 3000
+        },
+        {
+            "PowerHint": "DISPLAY_UPDATE_IMMINENT",
+            "Node": "FGUClampMin",
+            "Value": "40",
+            "Duration": 100
+        },
+        {
+            "PowerHint": "EXPENSIVE_RENDERING",
+            "Node": "GPUMinFreq",
+            "Value": "553000000",
+            "Duration": 0
+        },
+        {
+            "PowerHint": "CAMERA_STREAMING_HIGH",
+            "Node": "GPUMinFreq",
+            "Value": "836000000",
+            "Duration": 0
+        },
+        {
+            "PowerHint": "CAMERA_STREAMING_HIGH",
+            "Node": "CPUBigClusterMinFreq",
+            "Value": "1526000",
+            "Duration": 0
+        },
+        {
+            "PowerHint": "SUSTAINED_PERFORMANCE",
+            "Node": "CPUBigClusterMinFreq",
+            "Value": "1526000",
+            "Duration": 0
+        },
+        {
+            "PowerHint": "DOUBLE_TAP_TO_WAKE",
+            "Node": "DoubleTapWake",
+            "Value": "1",
+            "Duration": 0
+        }
+    ],
+    "AdpfConfig": [
+        {
+            "Name": "ADPF_DEFAULT",
+            "PID_On": true,
+            "PID_Po": 5.0,
+            "PID_Pu": 3.0,
+            "PID_I": 0.001,
+            "PID_I_Init": 200,
+            "PID_I_High": 512,
+            "PID_I_Low": -120,
+            "PID_Do": 500.0,
+            "PID_Du": 0.0,
+            "SamplingWindow_P": 1,
+            "SamplingWindow_I": 0,
+            "SamplingWindow_D": 1,
+            "UclampMin_On": true,
+            "UclampMin_Init": 384,
+            "UclampMin_LoadUp": 384,
+            "UclampMin_LoadReset": 512,
+            "UclampMin_High": 768,
+            "UclampMin_Low": 0,
+            "ReportingRateLimitNs": 83333333,
+            "TargetTimeFactor": 1.0,
+            "StaleTimeFactor": 10.0,
+            "GpuBoost": false
+        }
+    ]
+}

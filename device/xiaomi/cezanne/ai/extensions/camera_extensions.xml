@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the CameraX extensions vendor library (Bokeh on the APU, org.cezanne.ai) -->
+<permissions>
+    <library name="androidx.camera.extensions.impl"
+            file="/vendor/framework/cezanne-camera-extensions.jar"/>
+</permissions>

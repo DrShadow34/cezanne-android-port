@@ -1,0 +1,37 @@
+From 0d9235d9012324dfc9ff519b7b9eecd2020389d3 Mon Sep 17 00:00:00 2001
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 05:33:13 +0100
+Subject: [PATCH] cros_gralloc: drop DRM master on primary nodes
+
+The allocator opens the display's primary node when no render node has a
+backend (mediatek-drm + panfrost) and became DRM master, so
+drm_hwcomposer's DRM_IOCTL_SET_MASTER failed with EBUSY and it fell back
+to a headless display.
+
+Change-Id: I578fb639854a5374c7d01ffee8749491b09efd74
+---
+ cros_gralloc/cros_gralloc_driver.cc | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index 706dee9..f2c5af9 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -109,6 +109,14 @@ static struct driver *init_try_node(int idx, char const *str)
+ 	if (fd < 0)
+ 		return NULL;
+ 
++	/*
++	 * Opening a primary node makes the first opener DRM master. Buffers
++	 * do not need it, the composer does: on a display controller without
++	 * a render node (and a GPU minigbm has no backend for) the allocator
++	 * would otherwise keep the composer from ever setting a mode.
++	 */
++	drmDropMaster(fd);
++
+ 	drv = drv_create(fd, NULL);
+ 	if (!drv)
+ 		close(fd);
+-- 
+2.56.1
+

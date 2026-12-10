@@ -1,0 +1,33 @@
+From: android17-cezanne <26345330+DrShadow34@users.noreply.github.com>
+Subject: [PATCH] fs: keep PID 1's shared fs_struct usable for Android's init
+
+Android's init calls unshare() for its mount namespaces while its property
+service thread still shares the initial fs_struct. Since 7.x the kernel then
+points that fs_struct at nullfs: the thread cannot reach /sys/fs/selinux any
+more, so every SELinux check of the property service fails ("SELinux
+permission check failed", logged as denied with permissive=0 even in
+permissive mode), init cannot set a single property and adbd / USB never
+come up. Firmware loads from kworkers fail the same way. Keep the old
+behaviour for the Android kernel.
+---
+--- a/fs/fs_struct.c
++++ b/fs/fs_struct.c
+@@ -192,9 +192,15 @@
+ 	/* @old_fs may be dangling but for comparison it's fine */
+ 	if (old_fs != userspace_init_fs)
+ 		return;
+-	pr_warn("VFS: Pid 1 stopped sharing filesystem state\n");
+-	set_fs_root(userspace_init_fs, &init_fs.root);
+-	set_fs_pwd(userspace_init_fs, &init_fs.root);
++	/*
++	 * Android's init unshares its filesystem state while setting up its
++	 * mount namespaces, after its property service thread started on the
++	 * shared one: reverting that to nullfs cuts the thread off
++	 * /sys/fs/selinux (every SELinux check of the property service fails,
++	 * no property gets set) and kworkers off /vendor/firmware. Keep the
++	 * stale state usable, as before.
++	 */
++	pr_info("VFS: Pid 1 stopped sharing filesystem state (kept for Android)\n");
+ }
+ 
+ struct fs_struct *switch_fs_struct(struct fs_struct *new_fs)
