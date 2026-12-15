@@ -1,6 +1,6 @@
 # Licence of device/
 
-The device tree (`xiaomi/cezanne`) is the port's own work and is **MIT**
+The device tree (`xiaomi/cezanne`) is written for this port and is **MIT**
 ([../LICENSES/MIT.txt](../LICENSES/MIT.txt)), the repository's licence,
 except where a file's own `SPDX-License-Identifier` / copyright header or
 the table below says otherwise.

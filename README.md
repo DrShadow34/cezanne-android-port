@@ -6,16 +6,17 @@ MT6885 / Dimensity 1000+) on the mainline Linux kernel of
 
 Not the usual route of a vendor kernel with MIUI's vendor partition: the
 kernel is mainline 7.3.1 with the Linux port's drivers, and the vendor side
-is written for it — our own HALs and daemons for the modem, radio, camera,
-GNSS, fingerprint, sensors, audio, charging and the rest. From the stock
-system only the firmware the hardware itself loads is used (taken from
-the phone's own partitions at build time, not included here).
+(HALs and daemons for the modem, radio, camera, GNSS, fingerprint,
+sensors, audio, charging and the rest) is written for that kernel. From
+the stock system only the firmware the hardware itself loads is used
+(taken from the phone's partitions at build time, not included here).
 
 What works and what doesn't: [HARDWARE.md](HARDWARE.md).
 
 ### Caveats
 
-1. Like the Linux port, this was written with an AI assistant (Claude) and
+1. Most of this repository (code, patches, documentation) was written by
+   Claude, Anthropic's AI model, as was most of the Linux port. It was
    tested on one phone.
 2. No support whatsoever. Flashing replaces MIUI; keep a backup of your
    partitions and know how to get back to the stock ROM (MIUI fastboot ROM

@@ -25,7 +25,7 @@ Known gaps
   Photos installed.
 - GPS only (no GLONASS / Galileo), it needs mobile network coverage, and
   the first fix after installing can take several minutes under open sky.
-- No recovery of our own and no OTA updates: updates are installed like
+- No dedicated recovery and no OTA updates: updates are installed like
   this package (data is erased again unless told otherwise).
 - Face unlock is a convenience: a good video on a good screen may still
   pass its liveness check.

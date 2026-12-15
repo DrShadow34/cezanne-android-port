@@ -55,7 +55,7 @@
  FRAME_PIXELS = 2_100_000			# frames up to 1080p (2x: 4K)
  IDLE = 30				# s without a client: exit
  MAX_PIXELS = 64 << 20			# input
-@@ -94,12 +112,21 @@
+@@ -94,12 +112,29 @@
  
  class Inhibit:
  	"""no system sleep during a job (systemd-inhibit closes all but stdio,
@@ -64,21 +64,29 @@
 +	wake lock)"""
  	def __enter__(self):
 +		if ANDROID:
-+			with open('/sys/power/wake_lock', 'w') as f:
-+				f.write('cezanne-ai')
++			# not in a Waydroid container: /sys is read-only there and the
++			# host's own suspend policy applies (the job ran into EROFS)
++			self.locked = False
++			try:
++				with open('/sys/power/wake_lock', 'w') as f:
++					f.write('cezanne-ai')
++				self.locked = True
++			except OSError:
++				pass
 +			return
  		self.p = subprocess.Popen(['systemd-inhibit', '--what=sleep', '--who=cezanne-upscaled',
  					   '--why=AI on the APU', '--mode=block', 'sleep', 'infinity'])
  
  	def __exit__(self, *a):
 +		if ANDROID:
-+			with open('/sys/power/wake_unlock', 'w') as f:
-+				f.write('cezanne-ai')
++			if self.locked:
++				with open('/sys/power/wake_unlock', 'w') as f:
++					f.write('cezanne-ai')
 +			return
  		self.p.terminate()
  		self.p.wait()
  
-@@ -136,6 +163,25 @@
+@@ -136,6 +171,25 @@
  			out_size = 16 * w * h * 3
  		elif kind == 'depth':
  			out_size = DEPTH_SIZE * DEPTH_SIZE * 4
@@ -104,7 +112,7 @@
  		elif kind == 'segment':
  			out_size = SEG_SIZE * SEG_SIZE * 4
  			if req.get('model', 'objects') not in ('objects', 'people'):
-@@ -150,22 +196,41 @@
+@@ -150,22 +204,41 @@
  			raise ValueError(f'unknown job {kind}')
  		if not 0 < w * h <= MAX_PIXELS or min(w, h) < 1:
  			raise ValueError(f'bad size {w}x{h}')
@@ -150,7 +158,7 @@
  		else:
  			r = 4 if kind == 'upscale' else scale
  			out = np.frombuffer(mo, np.uint8).reshape(r * h, r * w, 3)
-@@ -245,6 +310,106 @@
+@@ -245,6 +318,106 @@
  	reply(conn, ok=True, seconds=round(s, 2))
  
  
@@ -257,7 +265,7 @@
  def segment(conn, models, img, out, model):
  	"""U^2-Net (`model`: objects / people) on one MDLA core: ~3 s (the
  	APU's power-up and the network's setup included); the small salient one
-@@ -297,8 +462,25 @@
+@@ -297,8 +470,25 @@
  	reply(conn, ok=True, seconds=round(s, 1))
  
  

@@ -16,16 +16,16 @@ described in the Linux port's
 | Always-on display | the panel's own doze mode, dim or bright by ambient light, minute updates while suspended, pocket pause; sleeps after a while untouched and wakes on a tap or when the phone is moved |
 | GPU | Mesa Panfrost (GLES 3.1) and PanVK (Vulkan) |
 | Touch, keys | touch, power / volume keys, double tap to wake |
-| Telephony | our modem daemon and AIDL radio HAL over AT: dual SIM (DSDS), LTE / EN-DC registration, mobile data, calls with the modem's speech path (earpiece, speaker, wired headset, call noise suppression), SMS, USSD, SIM contacts, SIM hot swap, airplane mode |
+| Telephony | a modem daemon and an AIDL radio HAL over AT: dual SIM (DSDS), LTE / EN-DC registration, mobile data, calls with the modem's speech path (earpiece, speaker, wired headset, call noise suppression), SMS, USSD, SIM contacts, SIM hot swap, airplane mode |
 | Wi-Fi | 5 GHz station (~380 / 250 Mbit/s), link kept across suspend, hotspot, Wi-Fi Direct peer discovery |
 | Bluetooth | A2DP (aptX), GATT, HFP SCO with mSBC both ways |
 | Audio | stereo speakers, earpiece, two microphones, analog headphones (USB-C adapter), USB audio |
 | Sensors | accelerometer, gyroscope, compass, light, proximity, step detector / counter, significant motion, pick-up / tilt detection; auto-rotate |
-| Cameras | main, front (pop-up, with its motor and lights), ultrawide, macro, mono through libcamera's software ISP on the GPU and our camera HAL: preview, JPEG, video up to 2160p (4K at 60 fps as HEVC, 1080p up to 240 fps for slow motion), AF and tap to focus, flash, torch, manual exposure, concurrent cameras; CameraX extensions (Bokeh, Night, HDR) on the APU |
+| Cameras | main, front (pop-up, with its motor and lights), ultrawide, macro, mono through libcamera's software ISP on the GPU and an AIDL camera HAL: preview, JPEG, video up to 2160p (4K at 60 fps as HEVC, 1080p up to 240 fps for slow motion), AF and tap to focus, flash, torch, manual exposure, concurrent cameras; CameraX extensions (Bokeh, Night, HDR) on the APU |
 | Video | hardware decoding of H.264, HEVC, VP8, VP9 and AV1 (10-bit too) through VA-API; H.264 and HEVC encoding through v4l2_codec2; screen recording |
 | Fingerprint | under-display sensor through the TEE's Goodix TA: enrol, unlock (strong class), also from the always-on display |
-| Face unlock | own HAL on the front camera (convenience class, ONNX Runtime models) |
-| TEE | Microtrust TEE up with our TEE daemon (trusted app loading, storage, RPMB) |
+| Face unlock | a face HAL on the front camera (convenience class, ONNX Runtime models) |
+| TEE | Microtrust TEE up with a reimplemented TEE daemon (trusted app loading, storage, RPMB) |
 | Charging | USB / PD 9 V 2 A with the vendor JEITA bands, battery level and status, charge limit through LineageOS's charging control |
 | Power | s2idle suspend (wakes on Wi-Fi, power key, sensor hub, modem), MCUSYS-off idle, ~16.5 mA overnight standby with the always-on display asleep; power HAL with touch / launch boosts and ADPF |
 | Thermal | the kernel's thermal zones through the thermal HAL |
@@ -33,7 +33,7 @@ described in the Linux port's
 | Vibrator, LED | haptic effects, RGB notification LED, pop-up camera lights |
 | IR blaster | ConsumerIr HAL on the LIRC device (tested with a TV) |
 | NFC | NXP controller through AOSP's NXP HAL: on, discovery, a card activated (checked) |
-| GNSS | AIDL GNSS HAL around our own receiver (GPS + BeiDou L1, broadcast orbits); needs the modem registered |
+| GNSS | AIDL GNSS HAL around a software receiver on the DSP links (GPS + BeiDou L1, broadcast orbits); needs the modem registered |
 | AI | APU service and SDK for apps: Real-ESRGAN upscaling, subject masks, depth |
 | Google apps | MindTheGapps at build time (optional) |
 | Security | SELinux enforcing in release builds, software KeyMint and Gatekeeper |
@@ -51,5 +51,5 @@ described in the Linux port's
 | GNSS | GLONASS / Galileo / L5, a fix without the modem registered |
 | NFC | no secure element; reading / writing tags not seen by hand |
 | DRM | ClearKey only, no Widevine |
-| Security | hardware-backed KeyMint (TEE), verified boot with own keys, Play Integrity certification |
-| Recovery | no own recovery yet: the packages install from TWRP or fastboot |
+| Security | hardware-backed KeyMint (TEE), verified boot with custom keys, Play Integrity certification |
+| Recovery | no recovery built from this tree yet: the packages install from TWRP or fastboot |

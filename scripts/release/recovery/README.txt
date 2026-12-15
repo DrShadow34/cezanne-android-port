@@ -10,7 +10,7 @@ second package of the same build for fastboot.
 This is an early test build. It contains the phone's proprietary firmware
 files and is meant for testers only: please do not pass it on or upload it.
 
-THIS INSTALLER HAS NOT BEEN RUN ON A PHONE YET (we have no phone with
+THIS INSTALLER HAS NOT BEEN RUN ON A PHONE YET (it was not tried with
 OrangeFox). It checks the device, the partition sizes and the package
 before it writes anything, and reads back what it wrote. If it stops with
 an error, please send the text it showed; the fastboot package is the way

@@ -31,7 +31,11 @@ namespace {
 /*
  * Optics: main 64 MP f/1.89 (focal length 3466 px at 1.6 um from the Arch
  * port's stereo calibration), front 20 MP f/2.2, ultrawide 13 MP f/2.4
- * (119 deg), macro 5 MP f/2.4, mono 2 MP "depth" (1124 px at 1.75 um).
+ * (119 deg), macro 5 MP f/2.2 at 50 mm equivalent (Xiaomi's "telemacro":
+ * 4.2 mm on its 2.9 mm wide sensor; the main camera sees 2.16 times its
+ * field with it focused close, where a 4 mm lens moves out by 0.5 mm. It
+ * had 2.2 mm, the f-number, and twice the field), mono 2 MP "depth" (1124
+ * px at 1.75 um).
  */
 /*
  * Colour calibrations. The main sensor's is Xiaomi's, from a DNG of MIUI's
@@ -70,7 +74,7 @@ const ModelInfo kModels[] = {
          &kS5k3t2, 1600, {4.08e-7, 9.7e-8, 4.51e-8}},
         {"hi1337", 2, 1.73f, 2.4f, ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG, false, 1.12f,
          &kHi1337, 1600, {1.75e-7, 0.0, 5.59e-8}},
-        {"s5k5e9", 3, 2.2f, 2.4f, ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG, false, 1.12f,
+        {"s5k5e9", 3, 4.2f, 2.2f, ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG, false, 1.12f,
          &kS5k5e9, 1600, {3.74e-7, 1.87e-7, 1.20e-7}},
         {"ov02b1b", 4, 1.97f, 2.4f, ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO, false, 1.75f,
          nullptr, 1600, {5e-7, 0.0, 5e-8}},

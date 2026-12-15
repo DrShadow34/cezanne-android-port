@@ -1,5 +1,5 @@
 # partition, image bytes, sha256 of the image, file in the ROM: MIUI V14.0.5.0.SJNCNXM fastboot ROM (md5 1342c50d373956b036ede312f86b0b13); <lu>@<offset>: the preloader in the UFS boot LUs
-# our phone (2026-11-26): all SAME but logo (changed in the Arch port days); modem MOLY.NR15.R3.TC8.PR5.SP.V4.P50
+# the test phone (2026-11-26): all SAME but logo (changed in the Arch port days); modem MOLY.NR15.R3.TC8.PR5.SP.V4.P50
 lk 1711488 b3de4430746cac0f82e6e290d76db9d8e03ff2884c4eddfde6f3de2834ac768c lk.img
 lk2 1711488 b3de4430746cac0f82e6e290d76db9d8e03ff2884c4eddfde6f3de2834ac768c lk.img
 dpm_1 136208 02099b8e3c2c5c6217678963436b642f8ebfc15ffb828d6beed03da3f1b0de50 dpm.img
